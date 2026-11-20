@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { realpath, stat } from 'node:fs/promises';
 import { connect } from 'node:net';
@@ -623,6 +623,77 @@ async function quarantineLocatedEpisode(
   );
 }
 
+export async function runReconcile(
+  env: NodeJS.ProcessEnv,
+  paneId: string,
+  attemptId: string,
+  confirmed: boolean,
+): Promise<WorkflowResult | 'denied'> {
+  if (
+    !confirmed ||
+    !/^w[A-Za-z0-9]+:p[A-Za-z0-9]+$/.test(paneId) ||
+    !/^[0-9a-f]{64}$/.test(attemptId) ||
+    !env.HERDR_PLUGIN_STATE_DIR ||
+    !env.HERDR_SOCKET_PATH
+  )
+    return 'denied';
+  const permission = await readRuntimePermission(env);
+  if (!permission || (permission.targets !== 'all' && !permission.targets.includes(paneId))) return 'denied';
+  const state = new WorkflowState(env.HERDR_PLUGIN_STATE_DIR);
+  const herdr = socketControl(env.HERDR_SOCKET_PATH, env.HERDR_BIN_PATH);
+  const pane = await herdr.get(paneId);
+  const live = pane && pane.agent_status === 'working' ? scopeFromSnapshot(permission.serverId, pane) : null;
+  if (!live) return 'denied';
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 5000);
+  const attempt = beginWorkflow({
+    state,
+    scope: live.scope,
+    paneId,
+    workspaceId: live.workspaceId,
+    permission: () => readRuntimePermission(env),
+    signal: controller.signal,
+  });
+  let result: WorkflowResult | 'denied' = 'denied';
+  try {
+    const authority = await attempt.ready;
+    if (!authority?.ownsGeneration) throw new Error('exclusive reconciliation authority required');
+    const episodes = new EpisodeStore(state.directory);
+    await episodes.withEpisodeLock(paneId, () =>
+      episodes.withEpisodeLock(
+        'retry-session:' + JSON.stringify([live.scope.agent, live.scope.sessionId]),
+        async () => {
+          const previous = await state.sessionRetry(live.scope);
+          if (
+            !previous ||
+            previous.failure_episode_id !== attemptId ||
+            previous.pane_id !== paneId ||
+            previous.last_delivery_state !== 'uncertain' ||
+            (await state.recoveryQuarantined(live.scope))
+          )
+            return;
+          const fresh = await herdr.get(paneId);
+          if (!fresh || JSON.stringify(fresh) !== JSON.stringify(pane) || !(await authority.valid())) return;
+          const observationId = createHash('sha256')
+            .update(JSON.stringify(['manual-recovery', live.scope, attemptId, fresh.state_change_seq, randomUUID()]))
+            .digest('hex');
+          await authority.dispatch('completion', () =>
+            episodes.reconcileSessionRetry(live.scope.agent, live.scope.sessionId, observationId, previous),
+          );
+          result = 'finished';
+        },
+      ),
+    );
+  } catch {
+    result = 'denied';
+  } finally {
+    clearTimeout(timer);
+    const release = await attempt.finish();
+    if (release === 'shutdown_incomplete') result = release;
+  }
+  return result;
+}
+
 export async function runEvent(
   env: NodeJS.ProcessEnv,
   decide: EventDeps['decide'] = decideWithCli,
@@ -823,4 +894,10 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
   if (process.argv[2] === 'event') await runEvent(process.env);
   if (process.argv[2] === 'pause') reportWorkflowResult(await runControl(process.env, 'pause'), processOutput());
   if (process.argv[2] === 'resume') reportWorkflowResult(await runControl(process.env, 'resume'), processOutput());
+  if (process.argv[2] === 'reconcile') {
+    const args = process.argv.slice(3);
+    if (args.length !== 5 || args[0] !== '--pane' || args[2] !== '--attempt' || args[4] !== '--confirm-manual-recovery')
+      reportWorkflowResult('denied', processOutput());
+    else reportWorkflowResult(await runReconcile(process.env, args[1]!, args[3]!, true), processOutput());
+  }
 }

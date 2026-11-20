@@ -334,6 +334,18 @@ The adapter classifies fresh stopped observations even after an earlier recovery
 
 A recovery proposal waits until its episode-anchored deadline, then re-observes and asks `stop check` again before using Herdr's `agent prompt` command with the fixed instruction. Only an unchanged, ready `idle` or `done` agent is eligible. This is best-effort babysitting, not proof that the error is still current: the instruction asks the agent to continue from the last unfinished step, check prior success before repeating an operation, and avoid repeating completed actions. It permits one retry if the same failure is still current and asks for a report if the task is already complete. Blocked dialogs, including error and permission UI, require a person: no Codex/Pi non-approval dismissal has been proven. With approval disabled, approval proposals hand off to a human and never send keys. Herdr's status/session interfaces do not prove an exact current permission request or accepting control; the native verifier still returns no proof. An explicitly enabled best-effort path is described below. Quota exhaustion schedules bounded rechecks (5, 15, 45, 120 minutes, then up to six hours) and hands off at 24 hours. A unique, literal configured-model match in the existing screen excerpt can bring a check forward to one minute after the latest applicable exhausted limit resets, using fresh cached quota. This is a best-effort hint under the assumption of one stable login per tool/bucket in standard credential directories, not verified model/account binding. Missing or ambiguous matches and stale or unavailable quota retain deadline-driven quota rechecks; hints never delay a check or authorize input. The adapter reads the default steward config and snapshots, makes no extra Jev call, and does not refresh quota. Rechecks still re-observe the same session and reassess before any delivery. A prompt timeout, stall, or unknown write outcome is recorded as uncertain and is never automatically resent.
 
+#### Explicit reconciliation after manual recovery
+
+An uncertain recovery delivery stays fenced automatically, even after manual work resumes. To re-enable recovery for future failures, the adapter now accepts an explicit reconciliation command in the recovery plugin's environment:
+
+```bash
+agent-steward-herdr-adapter reconcile --pane <pane-id> --attempt <failure-episode-id> --confirm-manual-recovery
+```
+
+Use the exact 64-character `failure_episode_id` selected by that session's retry-history head, not an assessment request ID. The command requires an enabled plugin, a targeted pane reporting `working`, exclusive session authority, and an unchanged observation and selected uncertain attempt. Confirmation asserts that you manually recovered the agent and want a fresh retry budget; it does not assert that the old prompt was delivered. Quota history, lifecycle handoff, cancellation, unsafe association, and approval uncertainty are not reconciled.
+
+The operation sends no agent input. It preserves the old uncertain episode, writes a separate `confirmed_manual_recovery` receipt, and retires the selected history. A later fresh failure may start a new budget, but retained historical snapshots remain ineligible for replay. Failure or contention returns nonzero; do not delete state to force success. This command needs the same `HERDR_PLUGIN_*` and socket context as the event adapter; it does not discover a state root from the current directory. Reconciliation and installing a new package are separate operations.
+
 #### Activity-based recovery reset
 
 For long-running agents, the plugin's `targets.json` controls how long reported work must continue before an ordinary API-retry streak can end:

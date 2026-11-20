@@ -296,6 +296,58 @@ async function seedBoundEpisode(
   return { state, scope, ticket, token, episode };
 }
 
+for (const refusal of ['none', 'confirmation', 'attempt', 'session', 'busy', 'idle', 'paused'] as const)
+  test(`explicit reconciliation validates live authority (${refusal})`, async () => {
+    const world = await pluginWorld({ enabled: true, snapshot: snapshot({ agent_status: 'working' }) });
+    try {
+      const seeded = await seedBoundEpisode(world.state, world.serverId, { delivery: 'uncertain', confirmedApi: true });
+      if (refusal !== 'busy') await seeded.state.lease(seeded.scope).release(seeded.token);
+      if (refusal === 'session')
+        world.setSnapshot(
+          snapshot({
+            agent_status: 'working',
+            agent_session: {
+              agent: 'agy',
+              source: 'herdr:antigravity_cli',
+              kind: 'id',
+              value: 'replacement',
+            },
+          }),
+        );
+      if (refusal === 'idle') world.setSnapshot(snapshot());
+      if (refusal === 'paused') await seeded.state.pause(world.serverId);
+      const episodes = new EpisodeStore(world.state);
+      // Approval history is a separate safety boundary, not reconciliation input.
+      await episodes.recordApproval('w1:p1', {
+        pane_id: 'w1:p1',
+        agent: 'agy',
+        session_id: 's1',
+        digest: 'd'.repeat(64),
+        state: 'uncertain',
+        recorded_at: '2026-10-05T00:00:00Z',
+      });
+      const approvalBefore = await episodes.approval('agy', 's1');
+      const { runReconcile } = await import('../src/herdr-adapter/entry.ts');
+      const result = await runReconcile(
+        world.env,
+        'w1:p1',
+        refusal === 'attempt' ? 'c'.repeat(64) : 'a'.repeat(64),
+        refusal !== 'confirmation',
+      );
+      assert.equal(result, refusal === 'none' ? 'finished' : 'denied');
+      const selected = await seeded.state.sessionRetry(seeded.scope);
+      if (refusal === 'none') assert.equal(selected, null);
+      else assert.equal(selected?.last_delivery_state, 'uncertain');
+      assert.deepEqual(await episodes.approval('agy', 's1'), approvalBefore);
+      assert.equal(
+        world.methods.some((request) => request.method === 'agent.prompt'),
+        false,
+      );
+    } finally {
+      await world.close();
+    }
+  });
+
 test('Herdr socket request fails closed after a 2-second held connection', async () => {
   const world = await pluginWorld({ hold: 'total' });
   try {

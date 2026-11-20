@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { setDefaultTimeout, test } from 'bun:test';
-import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rename, rm } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -694,6 +694,94 @@ test('working confirmation tolerates other agents changing status but not this a
     await f.finish();
   }
 });
+
+test('explicit manual reconciliation starts a fresh budget without replaying the uncertain snapshot', async () => {
+  const f = await fixture();
+  try {
+    f.transport(async () => {
+      throw new Error('lost acknowledgment');
+    });
+    await f.stop();
+    f.advance(30_000);
+    await f.stop(true);
+    const old = (await f.state.sessionRetry(f.scope))!;
+    assert.equal(old.last_delivery_state, 'uncertain');
+    const store = f.episodes;
+    const prefix = `retry-session-${createHash('sha256').update('["pi","s1"]').digest('hex')}`;
+    const oldPath = join(
+      f.root,
+      `${prefix}.json.episode-${createHash('sha256').update(old.failure_episode_id).digest('hex')}.json`,
+    );
+    const bytes = await readFile(oldPath);
+    await store.reconcileSessionRetry('pi', 's1', 'a'.repeat(64), old);
+    assert.equal(await f.state.sessionRetry(f.scope), null);
+    assert.deepEqual(await readFile(oldPath), bytes);
+    const receipt = JSON.parse(
+      await readFile(join(f.root, `${prefix}.json.reconciliation-${'a'.repeat(64)}.json`), 'utf8'),
+    );
+    assert.equal(receipt.reason, 'confirmed_manual_recovery');
+    await assert.rejects(
+      store.advanceSessionRetry(
+        'pi',
+        's1',
+        {
+          ...old,
+          attempt_count: 0,
+          last_attempt_at: null,
+          last_delivery_state: 'none',
+        },
+        null,
+      ),
+    );
+    f.change();
+    await f.stop();
+    assert.equal((await f.state.sessionRetry(f.scope))?.attempt_count, 0);
+    assert.equal(f.prompts.length, 1, 'reconciliation itself must not send input');
+  } finally {
+    await f.finish();
+  }
+});
+
+for (const failure of ['receipt', 'head', 'stale', 'quota', 'handoff'] as const)
+  test(`manual reconciliation preserves uncertainty on ${failure}`, async () => {
+    const f = await fixture();
+    try {
+      f.transport(async () => {
+        throw new Error('lost acknowledgment');
+      });
+      await f.stop();
+      f.advance(30_000);
+      await f.stop(true);
+      const old = (await f.state.sessionRetry(f.scope))!;
+      const previous = failure === 'stale' ? { ...old, attempt_count: old.attempt_count + 1 } : old;
+      if (failure === 'quota' || failure === 'handoff') {
+        await f.episodes.recordSessionRetry('pi', 's1', {
+          ...old,
+          ...(failure === 'quota'
+            ? { quota_check_count: 1, last_quota_check_at: old.last_attempt_at }
+            : { lifecycle_handoff_sent: true }),
+        });
+      }
+      const before = await f.state.sessionRetry(f.scope);
+      const store = new EpisodeStore(f.root, () => Date.now(), {
+        io: {
+          rename: async (from, to) => {
+            if (
+              (failure === 'receipt' && String(to).includes('.reconciliation-')) ||
+              (failure === 'head' && String(to).endsWith('.head.json'))
+            )
+              throw new Error('publication unavailable');
+            await rename(from, to);
+          },
+        },
+      });
+      await assert.rejects(store.reconcileSessionRetry('pi', 's1', 'a'.repeat(64), previous));
+      assert.deepEqual(await f.state.sessionRetry(f.scope), before);
+      assert.equal(f.prompts.length, 1);
+    } finally {
+      await f.finish();
+    }
+  });
 
 test('uncertain delivery remains blocked despite changed screens or a completed classification', async () => {
   const f = await fixture();

@@ -493,6 +493,64 @@ export class EpisodeStore {
     );
     if (!written) throw new CorruptEpisodeError();
   }
+  async reconcileSessionRetry(
+    agent: string,
+    sessionId: string,
+    observationId: string,
+    previous: Episode,
+  ): Promise<void> {
+    if (!/^[0-9a-f]{64}$/.test(observationId)) throw new CorruptEpisodeError();
+    const base = this.sessionPath(agent, sessionId);
+    await this.prepare();
+    const written = await withPrivateGuard(
+      this.directory,
+      `${basename(base)}.guard`,
+      async () => {
+        const current = await this.sessionRetry(agent, sessionId);
+        if (
+          !current ||
+          !isDeepStrictEqual(current, previous) ||
+          current.last_delivery_state !== 'uncertain' ||
+          current.attempt_count < 1 ||
+          current.quota_check_count !== 0 ||
+          current.lifecycle_handoff_sent ||
+          current.failure_episode_id === observationId ||
+          !(await this.retryHead(agent, sessionId))
+        )
+          throw new CorruptEpisodeError();
+        // Publish the human reconciliation receipt first. A partial publication
+        // leaves the old uncertainty selected; neither record claims delivery.
+        await writePrivateJson(
+          `${base}.reconciliation-${observationId}.json`,
+          {
+            protocol: 1,
+            agent,
+            sessionId,
+            observationId,
+            retiredRecordId: this.recordId(current),
+            bindingEpisodeId: workflowEpisodeId(current),
+            reason: 'confirmed_manual_recovery',
+          },
+          this.options,
+        );
+        await writePrivateJson(
+          base + '.head.json',
+          {
+            protocol: 1,
+            agent,
+            sessionId,
+            recordId: null,
+            completedObservationId: observationId,
+            bindingEpisodeId: workflowEpisodeId(current),
+          },
+          this.options,
+        );
+        return true;
+      },
+      this.options,
+    );
+    if (!written) throw new CorruptEpisodeError();
+  }
   async completeSessionRetry(
     agent: string,
     sessionId: string,
