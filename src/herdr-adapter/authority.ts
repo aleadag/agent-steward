@@ -426,6 +426,7 @@ export function reserveJobSlot(
   let bindingProof: WorkflowBinding | undefined;
   let historyProof: Episode | undefined;
   let writing: Episode | undefined;
+  let completing: string | undefined;
   let historyChanged = new AbortController();
   const episodes = new EpisodeStore(state.directory);
   const pendingMatches = async (): Promise<boolean> => {
@@ -433,6 +434,7 @@ export function reserveJobSlot(
     // Retain only this check's admitted snapshots, not a history of old proofs.
     const previousProof = historyProof;
     const previousWrite = writing;
+    const previousCompletion = completing;
     const binding = await state.binding(authority.scope);
     const episode = await state.sessionRetry(authority.scope);
     const successor =
@@ -444,6 +446,19 @@ export function reserveJobSlot(
       episode.workflow_episode_id === bindingProof.failureEpisodeId &&
       (await episodes.hasRetryHead(authority.scope.agent, authority.scope.sessionId)) &&
       isDeepStrictEqual(episode, await episodes.sessionRetry(authority.scope.agent, authority.scope.sessionId));
+    // A completion removes the selected episode. Accept only this job's exact
+    // admitted completion head, never arbitrary missing or replaced history.
+    const completed =
+      kind === 'progress' &&
+      previousCompletion !== undefined &&
+      bindingProof !== undefined &&
+      episode === null &&
+      (await episodes.sessionRetryCompleted(
+        authority.scope.agent,
+        authority.scope.sessionId,
+        previousCompletion,
+        bindingProof.failureEpisodeId!,
+      ));
     const matches =
       binding !== null &&
       binding.phase === 'pending' &&
@@ -451,20 +466,22 @@ export function reserveJobSlot(
       binding.workspaceId === parent.options.workspaceId &&
       binding.epoch === authority.ticket.epoch &&
       binding.generation === authority.generation &&
-      episode !== null &&
-      binding.historyPaneId === episode.pane_id &&
-      binding.failureEpisodeId === workflowEpisodeId(episode) &&
-      (bindingProof
-        ? isDeepStrictEqual(binding, bindingProof) &&
-          ([previousProof, previousWrite, historyProof, writing].some(
-            (proof) => proof !== undefined && isDeepStrictEqual(episode, proof),
-          ) ||
-            successor)
-        : kind === 'progress'
-          ? canResetAfterWorking(episode)
-          : episode.last_delivery_state === 'none' &&
-            episode.next_check_at !== null &&
-            episode.lifecycle_handoff_sent !== true) &&
+      (completed ||
+        (episode !== null &&
+          binding.historyPaneId === episode.pane_id &&
+          binding.failureEpisodeId === workflowEpisodeId(episode) &&
+          (bindingProof
+            ? isDeepStrictEqual(binding, bindingProof) &&
+              ([previousProof, previousWrite, historyProof, writing].some(
+                (proof) => proof !== undefined && isDeepStrictEqual(episode, proof),
+              ) ||
+                successor)
+            : kind === 'progress'
+              ? canResetAfterWorking(episode)
+              : episode.last_delivery_state === 'none' &&
+                episode.next_check_at !== null &&
+                episode.lifecycle_handoff_sent !== true))) &&
+      (!bindingProof || isDeepStrictEqual(binding, bindingProof)) &&
       !(await state.recoveryQuarantined(authority.scope));
     if (matches && !bindingProof) {
       bindingProof = binding!;
@@ -567,12 +584,23 @@ export function reserveJobSlot(
         completeWorking: async (observationId) => {
           if (kind !== 'progress' || !historyProof || !(await valid())) throw new Error('lost progress authority');
           const previous = historyProof;
-          await authority.dispatch(
-            'completion',
-            () =>
-              episodes.completeSessionRetry(authority.scope.agent, authority.scope.sessionId, observationId, previous),
-            proof,
-          );
+          completing = observationId;
+          try {
+            await authority.dispatch(
+              'completion',
+              () =>
+                episodes.completeSessionRetry(
+                  authority.scope.agent,
+                  authority.scope.sessionId,
+                  observationId,
+                  previous,
+                ),
+              proof,
+            );
+          } catch (error) {
+            lifetime.close();
+            throw error;
+          }
         },
         record: async (episode) => {
           const next = parseEpisode({

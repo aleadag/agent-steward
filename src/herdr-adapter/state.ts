@@ -326,6 +326,21 @@ export class EpisodeStore {
     await this.prepare();
     return (await this.retryHead(agent, sessionId)) !== null;
   }
+  async sessionRetryCompleted(
+    agent: string,
+    sessionId: string,
+    observationId: string,
+    bindingEpisodeId: string,
+  ): Promise<boolean> {
+    await this.prepare();
+    const head = await this.retryHead(agent, sessionId);
+    return (
+      head !== null &&
+      head.recordId === null &&
+      head.completedObservationId === observationId &&
+      head.bindingEpisodeId === bindingEpisodeId
+    );
+  }
   private recordId(episode: Episode): string {
     return createHash('sha256').update(episode.failure_episode_id).digest('hex');
   }

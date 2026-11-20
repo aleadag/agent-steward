@@ -497,7 +497,7 @@ test('working confirmation honors a five-second configured window without pollin
       `retry-session-${createHash('sha256').update('["pi","s1"]').digest('hex')}.json.episode-${oldRecord}.json`,
     );
     const before = await readFile(oldPath);
-    await f.confirmWorking(async (deadline) => {
+    const result = await f.confirmWorking(async (deadline) => {
       assert.equal(deadline.toISOString(), '2026-10-07T00:00:35.000Z');
       assert.equal(reads, 1);
       // Sleeping must hold neither the pane nor retry-session lock.
@@ -505,6 +505,7 @@ test('working confirmation honors a five-second configured window without pollin
       f.advance(5_000);
       assert.equal(reads, 1);
     });
+    assert.equal(result, 'finished', 'successful activity confirmation must release its job cleanly');
     assert.equal(reads, 2, 'one initial metadata read and one confirmation only');
     assert.equal(f.decisions(), decisions);
     assert.equal(await f.state.sessionRetry(f.scope), null);
@@ -515,6 +516,43 @@ test('working confirmation honors a five-second configured window without pollin
     await f.finish();
   }
 });
+
+for (const matching of [true, false])
+  test(`activity completion heartbeat accepts only its own completion (matching=${matching})`, async () => {
+    const f = await fixture('pi', 5);
+    const complete = EpisodeStore.prototype.completeSessionRetry;
+    const committed = deferred<void>();
+    const resume = deferred<void>();
+    let running: Promise<unknown> | undefined;
+    try {
+      await f.stop();
+      f.advance(30_000);
+      await f.stop(true);
+      f.status('working');
+      await f.stop();
+      EpisodeStore.prototype.completeSessionRetry = async function (...args) {
+        const [agent, session, observation, previous] = args;
+        await complete.call(this, agent, session, matching ? observation : 'f'.repeat(64), previous);
+        committed.resolve();
+        await resume.promise;
+      };
+      running = f.confirmWorking();
+      await within(committed.promise);
+      f.beat();
+      // Give the renewal time to inspect the already-committed head while the
+      // admitted completion still owns its generation and capacity guards.
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      assert.equal(f.authority.signal.aborted, !matching, 'only our exact completion may retain authority');
+      resume.resolve();
+      const result = await within(running);
+      if (matching) assert.equal(result, 'finished');
+    } finally {
+      resume.resolve();
+      await running;
+      EpisodeStore.prototype.completeSessionRetry = complete;
+      await f.finish();
+    }
+  });
 
 for (const interruption of ['idle', 'unknown', 'replaced', 'source_changed', 'pause', 'disabled', 'human'] as const)
   test(`working confirmation preserves the budget after ${interruption}`, async () => {
