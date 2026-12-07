@@ -123,6 +123,14 @@ test('fresh exhausted account windows use latest reset plus one minute', async (
   assert.equal(await quotaResetHint(observed, io), '2026-10-04T10:16:00.000Z');
   assert.equal(io.reads.length, 2);
 });
+
+test('explicitly disabled buckets cannot supply hints from a legacy model mapping', async () => {
+  const io = fixture({
+    configText: JSON.stringify({ quota_buckets: [], tools: ['pi'], candidates: [candidate] }),
+  });
+  assert.equal(await quotaResetHint(observed, io), null);
+  assert.equal(io.reads.length, 1, 'Disabled bucket must not be read');
+});
 for (const [context, expected] of [
   ['(model-one)', '2026-10-04T10:13:00.000Z'],
   ['model-one-plus', null],

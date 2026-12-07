@@ -1,23 +1,12 @@
 import { test } from 'bun:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { ConfigSchema, StopInputSchema } from '../src/contracts.ts';
+import { StopInputSchema } from '../src/contracts.ts';
 import { parseArgs, run } from '../src/cli.ts';
 import type { Invocation, Runtime } from '../src/cli.ts';
 
 const skill = readFileSync(new URL('../skills/agent-steward/SKILL.md', import.meta.url), 'utf8');
 const readme = readFileSync(new URL('../README.md', import.meta.url), 'utf8');
-test('mixed-billing example admits a default subscription and an explicit API candidate', () => {
-  const raw = JSON.parse(readFileSync(new URL('../examples/config-api.json', import.meta.url), 'utf8'));
-  const cfg = ConfigSchema.parse(raw);
-  assert.deepEqual(
-    cfg.candidates.map((candidate) => candidate.billing),
-    ['subscription', 'api'],
-  );
-  assert.equal(Object.hasOwn(raw.candidates[0], 'billing'), false);
-  assert.equal(Object.hasOwn(cfg.candidates[1]!, 'quota_bucket'), false);
-});
-
 const stopExample = JSON.parse(readFileSync(new URL('../examples/stop.json', import.meta.url), 'utf8'));
 
 function parseSkillCommands(text: string): string[] {
@@ -42,11 +31,6 @@ function assertCommandParity(usage: string[], text: string): void {
 function parseUsageForm(line: string): Invocation {
   let form = line.replace(/^agent-steward\s+/, '');
   form = form.replace(/^\[--config <path>\]\s+/, '--config ./config.json ');
-  form = form.replace('router start <task> --dry-run [--json]', 'router start "Review the parser" --dry-run --json');
-  form = form.replace('router start <task>', 'router start "Review the parser"');
-  form = form.replace('router start --dry-run -- <task>', 'router start --dry-run -- --help');
-  form = form.replace('router list [--limit <n>]', 'router list');
-  form = form.replace('router show <request-id> [--json]', 'router show "generated-id" --json');
   form = form.replace('stop list [--limit <n>]', 'stop list');
   form = form.replace('stop show <request-id> [--json]', 'stop show "generated-id" --json');
   form = form.replace('stop check < stopped-state.json', 'stop check');
@@ -116,10 +100,7 @@ async function emittedHelp(): Promise<string> {
     post: async () => {
       throw new Error('help must not post');
     },
-    terminal: { stdin: false, stdout: false },
-    launch: async () => {
-      throw new Error('help must not launch');
-    },
+    terminal: { stdout: false },
   };
   await run(['--help'], runtime);
   return out.join('');
@@ -138,12 +119,6 @@ test('bundled skill command forms match parsed actual CLI help and parser behavi
     [
       'help',
       'doctor',
-      'route',
-      'route',
-      'route',
-      'list',
-      'list',
-      'show',
       'quota-refresh',
       'quota-show',
       'quota-setup-agy',
@@ -154,33 +129,10 @@ test('bundled skill command forms match parsed actual CLI help and parser behavi
       'stop-show',
     ],
   );
-  const routes = invocations.filter((item) => item.kind === 'route');
-  assert.equal(routes.length, 3);
-  const [firstRoute, secondRoute, thirdRoute] = routes;
-  assert.ok(firstRoute && secondRoute && thirdRoute);
-  assert.equal(firstRoute.task, 'Review the parser');
-  assert.equal(firstRoute.dryRun, false);
-  assert.equal(firstRoute.json, false);
-  assert.equal(secondRoute.task, 'Review the parser');
-  assert.equal(secondRoute.dryRun, true);
-  assert.equal(secondRoute.json, true);
-  assert.equal(thirdRoute.task, '--help');
-  assert.equal(thirdRoute.dryRun, true);
-  assert.equal(thirdRoute.json, false);
 });
 
 test('command-form parity detects meaningful invocation drift', () => {
   const cases = [
-    ['--config ./config.json router start task --dry-run --json', '--config ./config.json router start task --json'],
-    ['--config ./config.json router start task --dry-run --json', '--config ./config.json router start task --dry-run'],
-    ['--config ./config.json router start task', 'router start task'],
-    ['--config ./config.json router start task', '--config other.json router start task'],
-    ['router start task', 'router start other-task'],
-    ['router start --dry-run -- --help', 'router start --dry-run -- --version'],
-    ['router list --limit 5', 'router list --limit 6'],
-    ['router list --json', 'router list'],
-    ['router show generated-id --json', 'router show generated-id'],
-    ['router show generated-id', 'router show other-id'],
     ['stop list --limit 5', 'stop list --limit 6'],
     ['stop list --json', 'stop list'],
     ['stop show generated-id --json', 'stop show generated-id'],
@@ -290,29 +242,7 @@ test('skill is harness-agnostic and has no Herdr launcher recipe', () => {
   assert.doesNotMatch(skill, /agent wait/);
   assert.doesNotMatch(skill, /pane close/);
   assert.doesNotMatch(skill, /idle\/done/);
-  assert.match(skill, /router start/);
-  assert.match(skill, /router list/);
-  assert.match(skill, /router show/);
   assert.match(skill, /stop check/);
   assert.match(skill, /stop list/);
   assert.match(skill, /stop show/);
-  assert.match(skill, /never type the CLI into a shell/i);
-});
-
-test('managed delegation preserves complete instructions and authorization boundaries', () => {
-  assert.ok(skill.includes('same complete instruction'));
-  const managedDelegation = skill.split('For managed delegation,')[1]?.split('\nRespect spawning restrictions:')[0];
-  assert.ok(managedDelegation, 'skill must include the managed-delegation instructions');
-  assert.match(
-    managedDelegation,
-    /complete `instruction` must include this invocation's unique `name`, assigned absolute `assigned_cwd`, and agreed report\/notification identity/,
-  );
-  assert.ok(skill.includes('spawning restrictions'));
-  assert.match(skill, /requested, not verified/);
-  assert.match(skill, /does not enable automatic approval/);
-  assert.match(skill, /may appear in local argv/);
-  assert.match(skill, /Do not use Bash\/Herdr to bypass a denied delegation tool/);
-  assert.ok(!skill.includes('executor: "agent-steward"'));
-  assert.ok(!skill.includes('--native-prompt-file'));
-  assert.ok(!skill.includes('routingBrief'));
 });

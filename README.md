@@ -1,6 +1,6 @@
 # Agent-steward
 
-Agent-steward's standalone CLI routes tasks to a native Codex, Pi, or agy executable. `router start --dry-run` produces a route preview; a live `router start <task>` launches the selected native process in the foreground. `stop check` assesses a user-prepared stopped-agent observation but does not send input. `quota refresh` collects measured limits from existing Codex, Pi, and AGY logins into local snapshots; routing never fetches quota. The CLI does not create steward-managed sessions, inspect existing sessions, adjust effort, or use Herdr to launch agents. Configuration describes a local inventory only. The separate bundled Herdr adapter is opt-in; building this package does not install or activate it.
+Agent-steward records subscription quota snapshots and assesses stopped agents. `stop check` assesses a user-prepared observation but does not send input. The bundled Herdr adapter is opt-in and can handle recovery and approval when separately enabled. Model selection belongs to Semantic Router, configured outside Steward.
 
 See the [release notes](RELEASE_NOTES.md) for unreleased changes and published alpha history.
 
@@ -32,7 +32,7 @@ nix build "path:.#checks.${system}.full-suite" --no-update-lock-file --no-link -
 
 `nix flake check` includes that full-suite check and the existing installed-package checks. Native CI runs the full-suite Nix check separately before the remaining flake checks, with one Nix build job at a time; a failure still fails the native job. Keep the native CI status required for merges and releases. A successful package build alone does not certify integration behavior, and this split does not resolve the outstanding timing-sensitive failures or change runtime safety checks.
 
-The package installs `result/bin/agent-steward` and `result/bin/agent-steward-herdr-adapter`, bundles the skill at `share/agent-steward/skills/agent-steward/SKILL.md`, and ships the disabled Herdr plugins at `share/agent-steward/herdr-plugins/`. Both wrappers use the package-local Bun runtime. The TypeScript sources compile to `lib/agent-steward/dist/src/**/*.js`; the wrappers run that JavaScript with Bun. Source and emitted files retain Bun-compatible `node:` API imports, so a separate Node executable is not required. Offline checks do not need credentials, agent executables, user configuration, or live Jev access.
+The package installs `result/bin/agent-steward` and `result/bin/agent-steward-herdr-adapter`, bundles the skill at `share/agent-steward/skills/agent-steward/SKILL.md`, and ships the disabled Herdr recovery plugin at `share/agent-steward/herdr-plugins/`. Both wrappers use the package-local Bun runtime. The TypeScript sources compile to `lib/agent-steward/dist/src/**/*.js`; the wrappers run that JavaScript with Bun. Source and emitted files retain Bun-compatible `node:` API imports, so a separate Node executable is not required. Offline checks do not need credentials, agent executables, user configuration, or live Jev access.
 
 ### Unreleased platform support
 
@@ -49,7 +49,7 @@ platform. Three-platform validation is established only when all three native
 jobs for the reviewed revision pass; unavailable builders or failed native
 observations remain verification gaps. Packaging tests use synthetic inputs and
 fake native/Herdr boundaries; they do not certify live Herdr supervision or
-real Codex/agy launches. Installing the bundled adapter does not activate it.
+real AGY quota collection. Installing the bundled adapter does not activate it.
 
 The standalone skill is [`skills/agent-steward/SKILL.md`](skills/agent-steward/SKILL.md). If a harness supports skills, a user may manually copy or link it into a skills directory selected for that harness. For example, after choosing a destination, set `SKILLS_DIR` to that user-selected directory and run:
 
@@ -66,55 +66,24 @@ These are optional manual instructions only. Agent-steward does not install skil
 agent-steward --help
 agent-steward --config ./config.json doctor
 agent-steward --config ./config.json doctor --json
-agent-steward --config ./config.json router start "Review the parser"
-agent-steward --config ./config.json router start "Review the parser" --dry-run --json
-agent-steward --config ./config.json router start --dry-run -- "--help"
-agent-steward router list
-agent-steward router list --json
-agent-steward router show "generated-id" --json
 agent-steward --config ./config.json quota refresh --json
+agent-steward --config ./config.json quota show --json
 agent-steward --config ./config.json stop check < stopped-state.json
 agent-steward stop list
 agent-steward stop list --json
 agent-steward stop show "generated-id" --json
 ```
 
-The first `router start` command launches the selected native agent in the foreground; the next returns a JSON route preview without launching. The `--` separator ends option parsing. The `router start --dry-run --` command previews the literal task `--help`; text after the separator is never treated as a CLI option. For doctor, start, stop, quota refresh, and quota show, `--config <path>` can appear before or after command tokens, before the separator. Router and stop list and show reject `--config`. Each route task is exactly one argument; quote multiword tasks. `stop check` reads one user-prepared version-2 observation from stdin and always writes JSON. It does not discover the stopped agent or create the input file; [`examples/stop.json`](examples/stop.json) shows the input shape.
+
+For `doctor`, `quota refresh`, `quota show`, and `stop check`, `--config <path>` can appear before or after the command tokens. Stop list and show reject `--config`.
 
 ### Local installation checks
 
-Run `agent-steward doctor` to check config readability, JSON/schema validity, enabled candidate syntax, PATH safety, required native executables, and the selected evaluator's API-key presence. It checks only enabled tools referenced by candidates. All PATH entries must be nonempty and absolute, matching live-launch requirements.
+Run `agent-steward doctor` to check config readability and schema validity, plus the selected evaluator's API-key presence. If Antigravity quota is configured, it also checks that PATH contains only nonempty absolute entries and resolves the `agy` executable. HTTP quota collectors do not require Codex or Pi executables.
 
 Human output marks checks with ✅ (pass), ❌ (fail), or ⏭️ (skipped), with suggested fixes indented on separate lines. JSON retains `pass`, `fail`, and `skipped` status strings. Independent checks continue after a failure; checks needing valid config or a safe PATH are skipped. Exit status is 0 when all required checks pass and 1 otherwise. `--json` returns `{ "schema_version": 1, "ok": true|false, "checks": [...] }`; each check includes `id`, `status`, and `message`, with `fix` on failures. Config failures also include `kind` (`read`, `json`, or `schema`) and may include credential-checked field names, never values or raw errors.
 
 Doctor runs offline without a terminal. It does not launch executables, read native auth stores or quota snapshots, contact providers, write history, or repair files. Executable versions, login state, and key validity remain unverified. Missing cloud evaluator keys fail the readiness check even though commands such as local history inspection do not need them. Local Ollama skips the key check; server and model availability remain unverified. A separate Node executable is not required by the packaged CLI.
-
-### Local route history
-
-To diagnose a failed route, run `agent-steward router show <request-id> --json`. New failure records retain the CLI's `reason_code` and a `diagnostics` object with the failure stage. Config diagnostics distinguish file-read, JSON, and schema failures; schema errors include up to 16 credential-checked field names, never their values. Jev failures include HTTP status when available and elapsed milliseconds. Transport failures distinguish HTTP, network, and timeout errors. Response failures use fixed `diagnostics.kind` categories: `json`, `schema`, `size_limit`, `depth_limit`, `answer_ids`, `answer_type`, `choice_options`, or `choice_mismatch`. Keys, task text, request payloads, raw response bodies, and upstream error messages are not logged. Older records remain readable but cannot recover details that were never recorded.
-
-New evaluator failures also include an optional `diagnostics.details` map. It holds at most 16 metrics with lowercase identifier names (up to 64 characters) and finite-number, boolean, or null values. Metric names are generated by the CLI, not copied from response keys. Option and question labels are not logged. New metrics fit the same schema rather than adding failure-specific fields.
-
-| Check | Detail meanings |
-| --- | --- |
-| `probability_sum` (historical records only) | `expected` is 1; `actual` is the total; `deviation` is total minus 1; `tolerance` was the allowed absolute deviation; `option_count` is the distribution size. |
-| `choice_mismatch` | `expected` is the maximum probability; `actual` is the returned choice's probability, or null when absent; `choice_present` distinguishes absence; `maximum_count` counts tied maxima; `option_count` is the distribution size. |
-| `answer_ids`, `choice_options` | `expected` and `actual` count keys; `missing_count` and `extra_count` reveal mismatches even when those counts are equal. |
-| `answer_type` | `expected` and `actual` indicate whether the requested and returned types are choice (`true`) or Noul (`false`). |
-
-`evaluation_index` counts HTTP attempts within the CLI request, starting at 0. For routing, 0 is pair selection and 1 is effort selection, if needed. `question_index`, when available, is the zero-based position in the submitted question-key order. Whole-response failures may have only an evaluation index. Local failures before an HTTP attempt do not advance it. The same details appear in launcher failure logs.
-
-Routing and stop assessment follow the returned choice label. Scores need not sum to one and are not normalized. Each score must be finite and within `[0,1]`, all requested options must be present, and at least one score must be positive. All-zero scores report `schema` with `question_index` and `option_count`. A missing or unknown returned choice still reports `choice_mismatch` as `invalid_response`. A present label that is not a maximum is accepted: the label is used, stderr prints `agent-steward: choice_mismatch`, and the same diagnostic details are stored on the success ledger event (`dry-run` or `launched`). Stop checks print that stderr line and do not write the router ledger. Stop ties at the maximum still require manual review; confidence and risk checks are unchanged. Older `probability_sum` failures remain readable but are no longer generated.
-
-`router list` shows the latest 20 recorded requests; `--limit <n>` changes the display without pruning history. `router show <request-id>` shows the folded decision fields, latest event, and exit code when recorded. Both commands support `--json` and read local history without loading config, requiring credentials, or calling Jev. A missing ledger gives an empty list; an unknown request ID exits 2 with `agent-steward: not_found` on stderr.
-
-The ledger is `$XDG_STATE_HOME/agent-steward/router.jsonl`, or `$HOME/.local/state/agent-steward/router.jsonl` when XDG state is unset. Before an append would exceed 5 MiB, the current file replaces `router.jsonl.1`; only that one backup is retained. Normal retained history is at most 10 MiB. An existing oversized ledger is preserved as the backup until the following rotation. `router list/show` read both files and fold events across them; older discarded requests are no longer available. Its directory is `0700` and both files are `0600`. Events record selected tool/provider/model/thinking/`quota_bucket`, evaluator usage, and native exit code when known. They never store task/prompt text, keys, pane IDs, PIDs, or planned-command displays. Credential detection blocks writes. API selections and their lifecycle events use version 2, with `selected.billing: "api"` and a null subscription bucket. `router list` displays `api` in the ACCOUNT column for API selections. This reflects configured billing, not verified runtime authentication or billing. New readers fold both versions and legacy account-alias records; unknown versions are rejected, not silently skipped.
-
-History compatibility is one-way: old binaries cannot read version-2 API events. Before enabling API routing, privately back up both `router.jsonl` and `router.jsonl.1` (when present) and the legacy config. To downgrade, stop concurrent steward writers, archive both mixed-version ledger files, and restore the pre-upgrade history and config. Keep directories `0700` and files `0600`; retain the archive for the newer reader rather than discarding or converting API events.
-
-History reads and writes share a local-filesystem lock (`router.jsonl.lock`) and wait up to five seconds for it. Normal errors release the lock, but a forcibly killed process can leave it behind. Remove the empty lock directory with `rmdir` only after confirming no history operation is still running; age alone does not prove a lock is stale.
-
-Records fold by Jev's `request_id`, not a workflow or native session ID. Events are `dry-run`, `launched`, `launch-failed`, `evaluation_failed`, and `exited`. `exited` means the foreground native process returned, not that its assigned job succeeded.
 
 ### Local stop history
 
@@ -124,43 +93,27 @@ Records fold by Jev's `request_id`, not a workflow or native session ID. Events 
 
 New adapter approval attempts link up to one assessment request ID under `approval.attempt_id`; retained older attempts may link two. `approval.gate` and `approval.checkpoint` identify where processing stopped: for example, `assessment_rejected` at `assessment_1`, or `observation_changed` at `after_assessment_1`. `approval.no_send_cleanup` reports cleanup separately from the stopping gate. `approval_skip` distinguishes a previously handed-off or delivered prompt from an uncertain session; new skips carry the retained original gate and assessments forward across rotation. If no original summary remains, `approval_diagnostics_missing: true` makes that gap explicit. A `human` handoff is not itself a high-risk judgment. If an assessment's separate ledger entry is missing but its attempt summary survives, `stop show` returns that summary with `assessment_record_missing: true`. `recorded_at_source` identifies whether the surrogate timestamp is the original approval-attempt time or, for older summaries without that time, the latest attempt-event time. Older records remain readable, but missing diagnostics cannot be reconstructed. Logging is best-effort, waits at most two seconds in the approval handler, and never changes approval, quarantine, or retry rules. These records do not prove native command execution.
 
-The ledger is `$XDG_STATE_HOME/agent-steward/stop.jsonl`, or `$HOME/.local/state/agent-steward/stop.jsonl` when XDG state is unset. Retained history uses the same 5 MiB rotation rules as route history. Events record credential-checked assessment fields, evaluator usage, and bounded fixed-code approval diagnostics, never pane IDs, session IDs, command/screen/instruction text, raw provider responses, or credentials.
+The ledger is `$XDG_STATE_HOME/agent-steward/stop.jsonl`, or `$HOME/.local/state/agent-steward/stop.jsonl` when XDG state is unset. Before an append would exceed 5 MiB, the current file replaces `stop.jsonl.1`; the reader folds both files. The directory uses mode `0700` and both files use `0600`. Reads and writes share the local `stop.jsonl.lock` with a five-second wait. Events record credential-checked assessment fields, evaluator usage, and bounded fixed-code approval diagnostics, never pane IDs, session IDs, command/screen/instruction text, raw provider responses, or credentials.
 
-### Foreground native launch (alpha)
+### Assess a stopped agent
 
-A live `router start <task>` requires terminal input and output, rejects `--json`, and stays attached to the selected Codex, Pi, or agy process until it exits. The native process inherits the caller's terminal and working directory. A zero exit status means only that the process exited zero; it does not prove that the task was accepted or completed. The CLI does not create a steward session ID or enable automatic approval.
-
-The live route summary labels the selected provider, model, thinking level, and account as requested, not confirmed. Native flags request those settings; the CLI cannot verify the effective runtime model, effort, provider, or account. The executable is selected by its fixed tool name from `PATH`. Every PATH entry must be absolute and nonempty. Those entries are trusted caller configuration, not proof of executable identity. The package does not install native tools.
-
-The task is sent as one native process argument, so it may be visible briefly in local process listings. Do not put secrets in task text. The child receives the caller's environment except `TYPESAFE_API_KEY`; native provider credentials are otherwise passed through. For a non-TTY caller, use `--dry-run --json` for a route preview, then have an already-authorized caller launch the selected tool and requested settings using its own safe argv construction. Do not execute `planned_command.display` as a shell command: a preview is not a launch.
-
-A selected `--dry-run` route uses `schema_version: 1` for subscription billing or `schema_version: 2` for API billing when returned as JSON; stop results and stop errors use `schema_version: 2`. These JSON results include a `request_id`. The JSON form of a selected `--dry-run` result contains `decision: "selected"`, the chosen candidate, quota facts, the exact planned executable and argument array, and pair/effort evaluation metadata. Its request ID identifies the evaluation, not a session. A successful live foreground start emits no steward route-result JSON; the selected native process owns stdout, and `agent-steward` returns its exit status. When a stop observation has no meaningful context, the CLI returns this local result without calling Jev:
+`stop check` reads one user-prepared version-2 observation from stdin and returns one version-2 JSON result. It does not discover the stopped agent or create the input file; see [`examples/stop.json`](examples/stop.json). Without meaningful context it returns local manual review without calling the evaluator:
 
 ```json
 {"schema_version":2,"request_id":"request-42","decision":"stop_decision","proposed_action":{"kind":"manual_review"},"reason_code":"insufficient_context","waiting_for":"other","waiting_confidence":null,"risk_probability":null,"evaluation":null}
 ```
 
-Error envelopes have fixed messages and retain the command's schema version. For example, a route error is version 1 and a valid stop-command error is version 2. Malformed command-line arguments that do not select a command use the generic version-1 error.
+Valid stop-command errors use version 2; malformed command lines use the generic version-1 error. `stop check` exits 0 for an approval, recovery, or quota-wait proposal; 2 for `manual_review`; 3 for `no_action`; and 1 for errors. No exit code authorizes delivery. Errors never contain a partial proposal.
 
-A `router start --dry-run` route exits 0 for a complete selected preview and 1 for route errors. `stop check` exits 0 for an approval, recovery, or quota-wait proposal, 2 for `manual_review`, 3 for `no_action`, and 1 for errors. A successful live foreground start returns the native process exit status; a native exit status of 1 is not evidence of a steward route error or of task non-delivery, acceptance, or completion. Check `--dry-run` preview results and the `stop check` JSON result alongside their exit codes: no exit code authorizes delivery. `no_action` means no follow-up input should be sent, not that a person has no reason to respond. Errors never accompany a proposal or partial route.
-
-Routing first selects a tool/model pair, then selects one of that pair's configured thinking levels. A single configured level skips the second evaluation. Each Jev request has its own 30-second deadline with no retries, so a route can involve two sequential requests and two separate deadlines. Evaluation token usage measures Jev usage, not remaining subscription quota.
-
-Both routing evaluations receive quota windows with numeric `seconds_until_reset`, without `reset_at` or `current_time`; absolute reset timestamps remain in saved snapshots and result quota facts. The countdown uses the same captured clock as snapshot freshness checks, rounds up to whole seconds, and is zero when reset has passed. Fresh weekly windows also receive locally calculated `weekly_pacing`: `expected_remaining_percent` is `100 × time until reset / 7 days`, clamped to 0–100 using unrounded time; `deficit_percent` is the percentage-point shortfall below that budget, or zero; `over_budget` indicates a positive shortfall. After two days of a weekly window, 50% remaining is about 21.4 points below the expected 71.4%. Pacing is null for unknown, stale, or non-weekly windows; other window durations are not inferred. Jev receives these calculations rather than calculating pacing itself. These fields are evaluator inputs only; saved snapshots and result quota facts are unchanged.
-
-Routing excludes a candidate if any fresh applicable account or pool limit has zero remaining quota. AGY candidates are also excluded when any fresh applicable limit has less than 1% remaining; exactly 1% remains eligible. Other tools retain the exact-zero cutoff. If every enabled candidate is excluded, it returns `quota_exhausted` without evaluating or launching a model. Account windows are shared within a quota bucket; pool windows are shared within that bucket and pool. Unknown or stale quota remains eligible, but is not assumed full.
-
-Jev balances configured capabilities, relative cost, and quota health without fixed model tiers. Among comparably suitable candidates, the soft preference is on-pace subscription capacity, then API-paid capacity, then over-budget subscription capacity. Another healthy subscription takes precedence over API usage; one overspent subscription does not trigger a global API switch. All weekly account/pool windows governing a candidate apply together: a fresh over-budget window is not cancelled by another healthy window. Known on-pace usage requires at least one weekly window and all applicable weekly windows to be fresh and on pace. Missing/stale pacing establishes neither health nor overspending. Shared quotas are shared capacity, never independent allowances per model.
-
-Capability fit can override these soft preferences when a better-fit eligible candidate exists. If no candidate fully meets the task, Jev must still select the best available eligible candidate, including a sole remaining API model; there is no suitability refusal. Exhaustion exclusions remain hard. Earlier resets are not a spending priority: a short-window reset does not replenish weekly quota. Thinking selection uses configured levels and recognizes API quota as not applicable. Relative cost is a ranking hint, not measured consumption, a token price, or a spending cap. Pacing compares remaining quota to an even-spending budget, not a measured recent burn rate. These are evaluator preferences, not deterministic allocation or availability guarantees.
+Stop assessment uses the evaluator's returned choice label. Scores must be finite and between 0 and 1, cover all requested options, and contain at least one positive score. They need not sum to one. An unknown label is invalid; a valid label below the maximum prints `agent-steward: choice_mismatch` on stderr. A maximum-score tie still requires manual review.
 
 ## Configuration
 
 The default file is `$XDG_CONFIG_HOME/agent-steward/config.json`. If `XDG_CONFIG_HOME` is unset or empty, the CLI uses `~/.config/agent-steward/config.json`; a nonempty relative XDG path is invalid. `--config <path>` selects another file. Relative overrides resolve from the current directory. Snapshot paths are generated state, not configurable paths.
 
-Start from [`examples/config.json`](examples/config.json). It shows GPT Astra through Codex (`openai`) and Pi (`openai-codex`) using separate `codex` and `pi_codex` credential buckets, plus a Gemini-through-`agy` candidate using `antigravity`. IDs ending in `-example` are placeholders, not claims about live availability. `default` as a thinking-level ID means omit the effort override; configure it only when omission is valid for that exact model selector. Credentials do not belong in this file. When an evaluation is needed, provide the selected provider's key separately through `TYPESAFE_API_KEY` or `OPENROUTER_API_KEY`.
+Start from [`examples/config.json`](examples/config.json). Each `quota_buckets` entry names the quota to measure. A Codex entry also names the login source: use `{"bucket":"codex","auth_source":"pi"}` for Pi or `{"bucket":"codex","auth_source":"codex"}` for native Codex. Use `{"bucket":"xai"}` for Pi’s xAI login or `{"bucket":"antigravity"}` for native AGY. Legacy strings `pi_codex`, `codex`, `pi_xai`, and `antigravity` still work. An empty list opts out of collection. Credentials do not belong in this file.
 
-Select the evaluator separately from the models being routed:
+For stop assessments, select the evaluator:
 
 ```json
 "evaluator": {
@@ -180,57 +133,15 @@ To replace Jev with local [Laya](https://ollama.com/library/laya), use:
 }
 ```
 
-Laya requires Ollama 0.40.0 or later and a locally pulled model (`ollama pull laya`). The model defaults to `laya` when omitted; other System One-compatible models and tags, such as `kev:4b-q8_0`, pass through unchanged and require their own runtime compatibility and decision-quality checks. Requests use the fixed `http://localhost:11434/v1/systemone` endpoint, without an API key or authorization header. Other HTTP endpoints are not enabled. Routing and stop assessments use the same response validation, privacy checks, approval thresholds, 30-second deadline, and no-retry policy. An unavailable server, missing model, or rejected request fails without cloud fallback. Ollama's model/context and option limits still apply; steward does not split or truncate requests to fit them. Confidence values from different models are not an assurance of equivalent decision quality.
+Laya requires Ollama 0.40.0 or later and a locally pulled model (`ollama pull laya`). The model defaults to `laya` when omitted; other System One-compatible models and tags, such as `kev:4b-q8_0`, pass through unchanged and require their own runtime compatibility and decision-quality checks. Requests use the fixed `http://localhost:11434/v1/systemone` endpoint, without an API key or authorization header. Other HTTP endpoints are not enabled. Stop assessments use the same response validation, privacy checks, approval thresholds, 30-second deadline, and no-retry policy. An unavailable server, missing model, or rejected request fails without cloud fallback. Ollama's model/context and option limits still apply; steward does not split or truncate requests to fit them. Confidence values from different models are not an assurance of equivalent decision quality.
 
 Existing `"jev": { "model": "jev-1.13.0" }` config remains accepted as Jev via TypeSafe. Omit both selectors to keep that default; supplying both `jev` and `evaluator` is invalid.
 
-For agy, configure one Gemini model with ordinary thinking levels, not a separate candidate per effort. Model IDs pass through unchanged: `gemini-3.8-flash` plus `medium` produces `--model=gemini-3.8-flash --effort=medium`. Non-default effort IDs must be `low`, `medium`, `high`, or `max`; `default` omits the effort flag. Jev, the selected result, and the native command retain the configured model and effort without model-suffix translation. Thinking levels contain only `id` and `description`, with no model overrides. AGY handles model-specific availability and effort restrictions; steward does not claim verified runtime selection.
+Missing `thresholds.risky` and `thresholds.choiceConfidence` default to `0.60` and `0.45`. Both are probabilities in `[0,1]`.
 
-`tools` lists enabled tool IDs. Known but disabled tools are not considered. IDs must be unique and unknown fields are rejected. Candidate `billing` is `subscription` (the default when omitted) or `api`, independently of tool or provider. Subscription candidates require `quota_bucket` and `quota_pool`: native Codex uses `codex`, Pi uses `pi_codex` or `pi_xai`, and agy uses `antigravity`. Native/Pi Codex snapshots stay separate even for matching logins. API candidates prohibit bucket/pool fields and can use any supported launcher. Every candidate requires finite positive relative `cost`, configured capabilities, and thinking levels. Credentials, provider account IDs, `accounts`, `account_id`, and snapshot paths are not accepted in steward config. The default TypeSafe evaluator model is `jev-1.13.0`; missing `thresholds.risky` and `thresholds.choiceConfidence` default to `0.60` and `0.45`, both finite probabilities in `[0,1]`.
+Existing `tools` and `candidates` configurations still discover subscription buckets when `quota_buckets` is omitted. Only enabled tool entries contribute; API-paid entries do not trigger quota collection. These legacy mappings can also support optional Herdr reset hints. Keep them if you use that feature; `cost`, `capabilities`, and `thinking_levels` are no longer used. An explicit `quota_buckets` list overrides legacy bucket discovery, including for reset hints.
 
-### API-paid candidates
-
-[`examples/config-api.json`](examples/config-api.json) mixes a legacy subscription candidate with an explicit API candidate. Its costs and capabilities are illustrative, not verified cross-model rankings. Configure keys, endpoints, and authentication in the native tool; `billing: "api"` does not switch credentials or prove actual billing. Routing and doctor do not read native auth stores. Enabled opposite-billing aliases of an indistinguishable native route are rejected; ignored provider labels or different thinking levels do not establish separate authentication routes. Pi collision checks conservatively account for provider/model case, provider-qualified selectors, whitespace, and possible `:thinking` suffixes without reading native registries. Ambiguous opposite-billing declarations may therefore be rejected even when a native registry treats a suffix literally; standalone literal IDs and all native argv remain unchanged. Fuzzy matching, native registry contents, and actual authentication/billing remain unverified.
-
-Adding an API candidate opts it into potentially billable routing. Steward does not check API credit, rate limits, or enforce a dollar budget. API facts are `{"status":"not_applicable","reason":"api_billed"}`: subscription quota does not apply, but capacity is not known unlimited or available. Selected API previews use version 2, `selected.billing: "api"`, and null `quota_bucket`/`quota_pool`. Subscription results remain version 1 unchanged; route errors remain version 1. Inspect both version and decision when parsing results.
-
-Quota show/refresh inspect subscription candidates only. An API-only inventory returns empty `buckets` successfully without snapshot/auth reads, quota collectors, or writes. Native provider rejection is left to the tool; steward does not automatically reroute or launch another paid attempt. Claude Code and configurable tool registration are future work; billing does not depend on the registration mechanism.
-
-### Optional evaluator policy sampling (development only)
-
-Normal tests use injected evaluators and make no paid requests. After separate authorization for each run, the source-checkout recipe below sends six synthetic scenarios to the explicitly selected evaluator. It never launches a native agent, calls a candidate model provider, reads native credentials, or uses real task text. Each candidate has one thinking level, so a run makes at most six sequential evaluator calls with existing deadlines and no retries. It reports preferred versus observed selections, including deviations; sampled results are evidence, not a guarantee of future choices.
-
-Choose exactly one configured evaluator. These commands may incur evaluator charges; do not run them as routine verification or retry a failed run without renewed authorization.
-
-TypeSafe:
-
-```bash
-nix develop path:. --command bun -e '
-import { makeEvaluator, postHttps } from "./src/jev.ts";
-import { runPolicyChecks } from "./tests/policy-check.ts";
-const evaluate = makeEvaluator({
-  provider: "typesafe", model: "jev-1.13.0",
-  apiKey: process.env.TYPESAFE_API_KEY ?? "", post: postHttps
-});
-console.log(JSON.stringify(await runPolicyChecks(evaluate)));
-'
-```
-
-OpenRouter:
-
-```bash
-nix develop path:. --command bun -e '
-import { makeEvaluator, postHttps } from "./src/jev.ts";
-import { runPolicyChecks } from "./tests/policy-check.ts";
-const evaluate = makeEvaluator({
-  provider: "openrouter", model: "~typesafe/jev-latest",
-  apiKey: process.env.OPENROUTER_API_KEY ?? "", post: postHttps
-});
-console.log(JSON.stringify(await runPolicyChecks(evaluate)));
-'
-```
-
-The six cases cover healthy subscriptions, independent healthy versus overspent subscriptions, API preference over overspent capacity, capability overrides, a sole imperfect-fit API candidate, and simultaneous account/pool constraints. No real-evaluator run is implied by unit-test or build success.
+If you are upgrading, replace calls to the old router commands and `steward-spawn` in your launchers. Steward no longer ships the Herdr launcher plugin. Existing `router.jsonl` files are left untouched, but the new CLI does not read them. It does not configure or call Semantic Router.
 
 ## Show captured quota
 
@@ -245,7 +156,7 @@ Weekly pacing: ↑ faster · ↓ slower than weekly budget (% of total quota)
 Captured remaining · all captured 30m ago
 ```
 
-Fresh weekly windows show burn pacing immediately after the remaining percentage: `60% (↑20.0%)` means usage is 20% of total quota ahead of an even weekly budget; `60% (↓20.0%)` means it is behind that budget. This is a gap in quota, not a relative change in burn speed. Pacing uses the same current-time calculation as routing and always shows one decimal place; gaps that round to zero display `(≈0.0%)`. Stale and non-weekly windows omit pacing.
+Fresh weekly windows show burn pacing immediately after the remaining percentage: `60% (↑20.0%)` means usage is 20% of total quota ahead of an even weekly budget; `60% (↓20.0%)` means it is behind that budget. This is a gap in quota, not a relative change in burn speed. Pacing compares remaining quota with an even seven-day budget and shows one decimal place; gaps that round to zero display `(≈0.0%)`. Stale and non-weekly windows omit pacing.
 
 On a terminal, the display uses standard terminal colors: cyan provider headings; green remaining bars and percentages above 25%, yellow at 25% or below, and red at 10% or below. Faster burn is red, slower burn is green, and on-pace indicators, historical measurements, timestamps, and the footer are dimmed. Historical warnings are yellow; snapshot failures are red. Set `NO_COLOR` (including an empty value) or `TERM=dumb` to disable color. Redirected output is always plain text.
 
@@ -255,7 +166,7 @@ Stale measurements are labeled `historical` with a reason, such as `expired` or 
 
 ## Refresh quota snapshots
 
-Run `agent-steward quota refresh` before routing when you want fresh measured limits. It refreshes each enabled, referenced credential bucket once, without a TTY, Jev, or a TypeSafe key. Human output is one line per bucket, such as `codex: written`. `--json` returns one object and a newline:
+Run `agent-steward quota refresh` when you want fresh measured limits. It refreshes each configured credential bucket once, without a TTY, Jev, or a TypeSafe key. Human output is one line per bucket, such as `codex: written`. `--json` returns one object and a newline:
 
 ```json
 {"schema_version":1,"request_id":"generated-id","decision":"quota_refresh","buckets":[{"bucket":"codex","status":"written"},{"bucket":"antigravity","status":"written"}]}
@@ -265,12 +176,14 @@ Statuses retain `written`, `unsupported`, `auth`, `fetch`, and `malformed`; Anti
 
 Collectors read existing logins only:
 
-| Bucket | Auth store | Measured endpoint |
+| Quota and login source | Auth store | Measured endpoint |
 | --- | --- | --- |
-| `codex` | `$CODEX_HOME/auth.json`, default `~/.codex/auth.json`; ChatGPT login | ChatGPT WHAM usage |
-| `pi_codex` | `$PI_CODING_AGENT_DIR/auth.json`, default `~/.pi/agent/auth.json`; `openai-codex` OAuth | ChatGPT WHAM usage |
-| `pi_xai` | The same Pi file; `xai` OAuth (SuperGrok) | Grok CLI-proxy billing credits; omitted `creditUsagePercent` with a usable reset is stored as 100% remaining |
+| Codex, `auth_source: "codex"` | `$CODEX_HOME/auth.json`, default `~/.codex/auth.json`; ChatGPT login | ChatGPT WHAM usage |
+| Codex, `auth_source: "pi"` | `$PI_CODING_AGENT_DIR/auth.json`, default `~/.pi/agent/auth.json`; `openai-codex` OAuth | ChatGPT WHAM usage |
+| xAI | `$PI_CODING_AGENT_DIR/auth.json`, default `~/.pi/agent/auth.json`; `xai` OAuth (SuperGrok) | Grok CLI-proxy billing credits; omitted `creditUsagePercent` with a usable reset is stored as 100% remaining |
 | `antigravity` | `~/.gemini/antigravity-cli/antigravity-oauth-token`; consumer OAuth | Native AGY `/usage` and request-correlated statusLine quota |
+
+Configure either or both Codex login sources. There is no fallback between stores. WHAM quota is account-scoped: these can be different accounts, and selecting a source only affects quota measurement, not the login used by an agent. Native Codex and Pi logins retain separate cache files, `codex.json` and `pi_codex.json`, respectively. `quota show` and Herdr read only the configured bucket’s file.
 
 Explicit `CODEX_HOME` and `PI_CODING_AGENT_DIR` values must be absolute and nonempty. Codex/Pi collectors do not renew tokens: missing, expired, or unusable credentials report `quota_auth`. Their pinned HTTPS requests have a 15-second deadline, no retries, and at most one same-host redirect. Steward never implements OAuth renewal, writes credentials, scans browsers/keyrings, scrapes CSRF tokens, or sends model prompts. AGY may renew its existing consumer login itself, provided the native principal remains unchanged. Steward identifies legacy credentials by the Google ID-token subject and, when `id_token` is absent, newer credentials by `id_token_email`. Only a namespaced hash is stored; switching formats invalidates previous AGY snapshots.
 
@@ -298,13 +211,13 @@ Migrate AGY candidates from `quota_pool: "primary"` to `"gemini"` or `"third_par
 
 [`examples/quota.json`](examples/quota.json) illustrates collector-shaped data, not live measurements. A snapshot has `schema_version: 1`, a `source` (`codex`, `pi_codex`, `pi_xai`, or `antigravity`), a 64-character lowercase SHA-256 `identity_fingerprint`, and `windows`. The fingerprint hashes the bucket prefix and provider identity; raw account IDs, emails, and tokens are never stored. Each window has a scope (`{"type":"account"}` or `{"type":"pool","pool_id":"primary"}`), `remaining_percent`, `observed_at`, `reset_at`, and `valid_until`. Optional `id` and `cadence` (`weekly` or `other`) preserve measured window labels. Times must be RFC 3339 with an offset; observation must precede reset and validity. Collectors cap validity at the earlier of reset and one hour after observation.
 
-Routing reads snapshots once per enabled bucket and never reads auth stores. Route JSON and ledger selections use `selected.quota_bucket`; route quota facts use `quota.quota_bucket`. Account-scoped windows apply to every candidate on the bucket; a pool window applies only to the exact configured pool. Extra HTTP-provider limits stay account-scoped; AGY uses only the explicit native pool mapping above. All applicable facts are retained. Missing fingerprints, missing or unmatched pool windows, malformed/unreadable snapshots, expired validity, passed resets, and future observations make affected quota unknown, never full. Stale remaining percentages are withheld. A snapshot does not bind a launched agent to that login.
+Account-scoped windows are shared within a bucket; pool-scoped windows apply only to the matching pool. Extra HTTP-provider limits stay account-scoped, and AGY uses the explicit native pool mapping above. Missing or stale measurements do not imply full quota. A snapshot does not bind a running agent to the measured login.
 
 Config files, snapshots, stop stdin, quota responses, and Jev request/response bodies are each limited to 1,048,576 UTF-8 bytes and 64 nested object/array levels. Inputs over a limit are rejected rather than truncated.
 
 ## Decision and privacy boundaries
 
-Both dry-run previews and live starts send the supplied task, configured candidate facts, applicable snapshot facts, and fixed evaluator questions to the configured provider: `https://api.typesafe.ai/v1/systemone` for TypeSafe, `https://openrouter.ai/api/v1/systemone` for OpenRouter, or `http://localhost:11434/v1/systemone` for local Ollama Laya. `stop check` sends the supplied version-2 observation, including context and any structured action hints, with fixed classification questions when evaluation is needed. Send only the excerpt around the current stop. Routing and stop checks do not inspect terminal history, repository files, provider credentials, live account state, or Herdr, and do not persist request/response bodies. Only explicit `quota refresh` reads the documented auth stores and contacts quota endpoints; credentials never enter Jev state. If context is absent, blank, null, or empty, even action hints produce local manual review without a Jev call or API-key requirement. A meaningful context is required before Jev evaluation.
+`stop check` sends the supplied version-2 observation, including context and any structured action hints, with fixed classification questions to the configured evaluator when needed. Send only the excerpt around the current stop. The standalone command does not inspect terminal history, repository files, native provider credentials, live account state, or Herdr, and does not persist request/response bodies. Only explicit quota refresh reads the documented native auth stores and contacts quota endpoints; those credentials never enter evaluator state. If context is absent, blank, null, or empty, even action hints produce local manual review without an evaluator call or API-key requirement.
 
 Before sending, the CLI rejects either configured TypeSafe or OpenRouter key if it appears in outbound data and checks a limited set of recognizable credential patterns: private-key headers, common `sk-`/GitHub token prefixes, AWS `AKIA` keys, Bearer tokens, and values under credential-named fields. It also checks caller IDs and output for both configured keys. Detection is incomplete and may miss unfamiliar or encoded secrets, while rejecting token-like ordinary text. Do not rely on it to make sensitive input safe. The opt-in evaluation sends the supplied context through the configured provider to Jev.
 
@@ -326,9 +239,7 @@ After separate review and explicit authorization, an operator can link the **dis
 herdr plugin link --disabled "<package-path>/share/agent-steward/herdr-plugins/agent-steward-recover"
 ```
 
-The package supplies `herdr-plugins/agent-steward-recover` (`herdr-plugin.toml`, `run.sh`, adapter link) and `herdr-plugins/agent-steward-launcher` (`herdr-plugin.toml`, `dispatch.sh`, `log-failure.sh`, renderer link). The TypeScript `bin/steward-spawn` helper opens a launcher pane with literal task argv, choosing the largest pane and split direction when direction is omitted. It finds the configured `agent-steward` command on PATH and strips `TYPESAFE_API_KEY` before calling Herdr. Its generated launch script has mode 0600 in a mode-0700 temporary directory. Nix exposes a `steward-spawn` package containing only this command so it can coexist with a configured CLI wrapper. Linking disabled is not activation: do not enable the plugin in a normal Herdr session without a separate opt-in. Independently review bounded text disclosure and retry behavior before opt-in. Packaging tests use an isolated fake Herdr socket and CLI; they do not establish safe live activation. Live AGY menu correlation is not claimed by this change.
-
-With the updated packaged launcher plugin and CLI, failed launcher commands also appear in `herdr plugin log list --plugin agent-steward-launcher`. The CLI invokes the plugin's `log-failure` action with only the request ID, reason code, and credential-checked diagnostics; native-agent output, task text, keys, and raw API errors are never captured. Reporting is limited to launcher-managed Herdr panes and waits at most two seconds for acceptance. An unavailable logging action prints `launcher_log_unavailable` without replacing the original error or exit status. Herdr retains a session-scoped command log, so the persistent route ledger remains the durable record. Updating the package alone does not relink an already installed plugin. Link the launcher to the built package directory, not a raw source directory: the source directory does not contain the packaged logging helper. To update an already enabled launcher, run `herdr plugin link "<package-path>/share/agent-steward/herdr-plugins/agent-steward-launcher" --enabled`.
+The package supplies `herdr-plugins/agent-steward-recover` with its manifest, run script, and adapter link. Linking disabled does not activate the plugin. Review bounded text disclosure and retry behavior before opting in. Packaging tests use an isolated fake Herdr socket and CLI; they do not establish safe live activation.
 
 The adapter classifies fresh stopped observations even after an earlier recovery handoff. Changed screens, revisions, and idle transitions do not reset retry counters: unresolved failures share their original budget and timing. An explicit fresh `completed` classification at `idle` or `done` closes ordinary recovery history so a later failure can start a new budget. Confirmed API-retry deliveries can also be rearmed after sustained reported activity, as described below. Neither signal certifies native success. Prior stop records and quarantine files remain retained; uncertain delivery, canceled provenance, corrupt state, and ambiguous association still require human review. An already attempted snapshot cannot be replayed after completion. Retained recovery records grow per stopped observation and are not automatically garbage-collected.
 
@@ -392,7 +303,7 @@ Each cleanup pass inspects at most 128 entries, deletes at most 32 generation di
 
 Offline repair is required for corrupt or ownerless remnants, shared selector temp files, legacy `scheduler-lease/owner.json` and stranded `takeover-guard` state. Disable the plugin and prevent restart, stop every adapter process sharing the state root, and independently verify all are dead in the same host/PID namespace before reviewing and removing only identified obsolete state. Preserve selected generations and selectors, episode records, approval-attempt/quarantine records and unrelated files. Guard and legacy recovery remain deliberate offline operations: do not infer guard safety from lease expiry or the selected owner's death, since another publisher may own it. Do not remove the version-2 lease directory to make a timeout appear successful. Enabling the plugin remains a separate explicit opt-in.
 
-Stable error codes are `invalid_input`, `invalid_config`, `missing_credentials`, `credential_detected`, `invalid_response`, `evaluation_failed`, `interactive_terminal_required`, and `launch_failed`. Messages are fixed and do not contain paths, submitted data, credentials, or raw evaluator or process errors. Diagnostics use stderr; JSON stdout contains one result and a newline.
+Stable error codes are `invalid_input`, `invalid_config`, `missing_credentials`, `credential_detected`, `invalid_response`, and `evaluation_failed`. Messages are fixed and do not contain paths, submitted data, credentials, or raw evaluator errors. Diagnostics use stderr; JSON stdout contains one result and a newline.
 
 Recognized other-pane writer contention temporarily blocks legacy association without creating a quarantine marker or initializing a recovery budget. After the writer finishes, a later fresh eligible event must repeat the full scan and ordinary authorization checks; lock release alone schedules no recovery. Unknown or malformed writer metadata, ambiguous history, uncertainty and cancellation remain blocked.
 
@@ -405,11 +316,3 @@ Automatic retirement of historical association-quarantine markers is not shipped
 Disable the plugin and prevent restart, then independently verify that every adapter invocation sharing the state root has exited. Disabling alone, lease expiry or a missing selected record does not establish quiescence or orphanhood. Back up the complete state root and review canonical and legacy history, heads, references, bindings and lease evidence. If ownership, cancellation or delivery is uncertain, stop for human review.
 
 Archive only the confirmed orphan association-quarantine marker outside the active state root, preserving its bytes. Keep all retry/quota counters, approval attempts, cancellation and delivery uncertainty, other markers and locks; never wipe the state directory or apply this exception to approval quarantine. Reenabling remains a separate explicit opt-in. Any later recovery still needs a fresh eligible observation and ordinary authorization; archiving a veto does not authorize input.
-
-## Command preview references
-
-Syntax baselines for this implementation are Codex 0.157.1, Pi 0.87.1, and `agy` 1.2.11. The Codex effort parser is available in the [0.157.1 version-pinned source](https://raw.githubusercontent.com/openai/codex/rust-v0.157.1/codex-rs/protocol/src/openai_models.rs); the Pi CLI reference is in the [0.87.1 source tag](https://github.com/badlogic/pi-mono/tree/v0.87.1). The agy baseline was checked against 1.2.11 CLI help/error contracts; separate model and effort flags were checked in a no-prompt 1.2.12 startup displaying Gemini 3.8 Flash (Medium) for `--model=gemini-3.8-flash --effort=medium`. These syntax references do not prove model availability or effective runtime effort. Pi documents that thinking levels can be clamped, and agy has model-specific effort restrictions; Codex accepts custom nonempty effort names.
-
-A preview includes a safely quoted display command and a separate literal `args` array, but never runs that command or adds task-delivery input. Codex and Pi include explicit provider selectors; agy uses existing settings. Neither syntax nor configuration proves which account authenticates. The card and JSON result label runtime model/effort and authentication/account binding as unverified.
-
-Offline tests use controlled fixtures and mock HTTP. A temporary fake native executable verifies the process boundary; tests do not contact Jev or launch real agents or models. The bundled skill distinguishes route previews from foreground starts and explains how to provide minimal, user-prepared stop input without treating a proposal as execution authority.

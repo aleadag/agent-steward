@@ -13,7 +13,7 @@ import {
 } from '../src/stop-ledger.ts';
 import { StewardError } from '../src/contracts.ts';
 import { fileSize, withLedgerLock } from '../src/ledger-io.ts';
-import type { LedgerRuntime } from '../src/ledger.ts';
+import type { LedgerRuntime } from '../src/ledger-io.ts';
 
 function memoryRuntime(files: Map<string, string>, env: LedgerRuntime['env']) {
   const modes: [string, number][] = [];

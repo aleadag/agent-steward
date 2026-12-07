@@ -1,24 +1,20 @@
 import { StopInputSchema, StopResultSchema, StewardError, errorResult } from './contracts.ts';
-import type { ErrorResult, FailureDiagnostics, Result, SelectedResult, StopInput, StopResult } from './contracts.ts';
+import type { ErrorResult, FailureDiagnostics, StopInput, StopResult } from './contracts.ts';
 import { loadConfig } from './config.ts';
 import { diagnose, renderDoctor } from './doctor.ts';
 import type { DoctorIO } from './doctor.ts';
-import { validateCandidateSyntax, shellQuote } from './commands.ts';
+import { shellQuote } from './shell.ts';
 import { agyPaths } from './agy-setup.ts';
 import { assertByteLength, assertJsonDepth } from './limits.ts';
-import { inspectQuota, loadQuota } from './quota.ts';
+import { inspectQuota } from './quota.ts';
 import { refreshQuota } from './quota-refresh.ts';
 import type { QuotaRefreshIO } from './quota-refresh.ts';
 import { assertNoCredentials, configuredApiKeys } from './privacy.ts';
 import type { CredentialKeys } from './privacy.ts';
 import { labeledChoiceMismatch, makeEvaluator } from './jev.ts';
 import type { Evaluate, HttpPost, Questions } from './jev.ts';
-import { route } from './routing.ts';
 import { assessStop } from './triage.ts';
-import { assertLiveTask, buildNativeLaunch } from './launch.ts';
-import type { NativeLaunch } from './launch.ts';
-import { appendEvent, readLedger, formatLedgerRecords } from './ledger.ts';
-import type { LedgerEventKind, LedgerRuntime } from './ledger.ts';
+import type { LedgerRuntime } from './ledger-io.ts';
 import { appendStopEvent, stopTool, readStopLedger, formatStopLedgerRecords } from './stop-ledger.ts';
 import type { AgyHookResult } from './agy-hook.ts';
 
@@ -27,9 +23,6 @@ export type Invocation =
   | { kind: 'doctor'; config?: string; json: boolean }
   | { kind: 'quota-setup-agy' }
   | { kind: 'quota-hook-agy' }
-  | { kind: 'route'; config?: string; task: string; dryRun: boolean; json: boolean }
-  | { kind: 'list'; limit: number; json: boolean }
-  | { kind: 'show'; requestId: string; json: boolean }
   | { kind: 'stop-list'; limit: number; json: boolean }
   | { kind: 'stop-show'; requestId: string; json: boolean }
   | { kind: 'stop'; config?: string }
@@ -62,22 +55,14 @@ export type Runtime = QuotaRefreshIO & {
   post: HttpPost;
   setupAgy: () => Promise<void>;
   runAgyHook: (input: string) => Promise<AgyHookResult>;
-  terminal: { stdin: boolean; stdout: boolean };
-  launch: (command: NativeLaunch) => Promise<number>;
-  logFailure?: (failure: ErrorResult) => Promise<void>;
+  terminal: { stdout: boolean };
 };
 
-const HELP = `agent-steward - standalone task routing and stopped-agent decisions
+const HELP = `agent-steward - quota snapshots and stopped-agent decisions
 
 Usage:
   agent-steward --help
   agent-steward [--config <path>] doctor [--json]
-  agent-steward [--config <path>] router start <task>
-  agent-steward [--config <path>] router start <task> --dry-run [--json]
-  agent-steward [--config <path>] router start --dry-run -- <task>
-  agent-steward router list [--limit <n>]
-  agent-steward router list --json
-  agent-steward router show <request-id> [--json]
   agent-steward [--config <path>] quota refresh [--json]
   agent-steward [--config <path>] quota show [--json]
   agent-steward quota setup agy
@@ -87,18 +72,11 @@ Usage:
   agent-steward stop list --json
   agent-steward stop show <request-id> [--json]
 
-Live router start requires terminal input and output and launches the selected native agent in the foreground.
-Live starts do not support --json. Dry-run prints a route preview without launching; --json returns that preview as JSON.
-The task is passed in argv and may appear briefly in local process listings; do not include secrets.
-Provider, model, thinking level and account are requested, not verified; the CLI creates no workflow session id.
-Native permission controls remain with the selected tool. The CLI does not invoke the optional Herdr wrapper.
-Router list/show read local request history only, without config or Jev. List defaults to 20 records.
-History never stores task text; exited means native-process return, not job success.
 Quota refresh collects Codex/Pi/AGY quota into $XDG_STATE_HOME/agent-steward/quota/ (default ~/.local/state/agent-steward/quota/).
 AGY requires explicit hook setup and native trust of its dedicated workdir; missing quota remains unknown.
 Quota show reads saved snapshots only, with relative capture/reset times; stale percentages are historical.
-Routing reads snapshots only. Show/refresh/setup/hook need no Jev key or caller terminal.
-Doctor checks local config, PATH, required executables and evaluator key presence only.
+Quota show/refresh/setup/hook need no evaluator key or caller terminal.
+Doctor checks local config, evaluator key presence, and the AGY executable when its quota bucket is enabled.
 Doctor does not read native auth stores, contact providers, launch agents or change files.
 Stop check reads JSON from stdin and writes a version-2 JSON result.
 Stop list/show read local stop history without config or Jev, never store pane/context, and are not delivery proof.
@@ -109,7 +87,6 @@ const DIAGNOSTICS: Record<string, string> = {
   quota_unreadable: 'agent-steward: quota_unreadable',
   quota_malformed: 'agent-steward: quota_malformed',
   quota_identity_mismatch: 'agent-steward: quota_identity_mismatch',
-  quota_stale: 'agent-steward: quota_stale',
   quota_unsupported: 'agent-steward: quota_unsupported',
   quota_auth: 'agent-steward: quota_auth',
   quota_fetch: 'agent-steward: quota_fetch',
@@ -124,7 +101,6 @@ function invalidInput(): never {
 export function parseArgs(argv: readonly string[]): Invocation {
   const separator = argv.indexOf('--');
   const options = separator < 0 ? argv : argv.slice(0, separator);
-  const taskTail = separator < 0 ? [] : argv.slice(separator + 1);
   let config: string | undefined;
   let help = false;
   const commandTokens: string[] = [];
@@ -144,35 +120,6 @@ export function parseArgs(argv: readonly string[]): Invocation {
     } else {
       commandTokens.push(token);
     }
-  }
-
-  if (commandTokens[0] === 'router' && (commandTokens[1] === 'list' || commandTokens[1] === 'show')) {
-    if (config !== undefined || separator >= 0) invalidInput();
-    const kind = commandTokens[1];
-    let json = false;
-    let limit = 20;
-    let requestId: string | undefined;
-    let hasLimit = false;
-    for (let index = 2; index < commandTokens.length; index++) {
-      const token = commandTokens[index]!;
-      if (token === '--json') {
-        if (json) invalidInput();
-        json = true;
-      } else if (kind === 'list' && token === '--limit') {
-        if (hasLimit) invalidInput();
-        hasLimit = true;
-        const value = commandTokens[++index];
-        if (value === undefined || !/^[1-9]\d*$/.test(value)) invalidInput();
-        limit = Number(value);
-        if (!Number.isSafeInteger(limit)) invalidInput();
-      } else if (kind === 'show' && !token.startsWith('-') && token.trim() && requestId === undefined) {
-        requestId = token;
-      } else invalidInput();
-    }
-    if (help) return { kind: 'help' };
-    if (kind === 'list') return { kind, limit, json };
-    if (requestId === undefined) invalidInput();
-    return { kind: 'show', requestId, json };
   }
 
   if (commandTokens[0] === 'stop' && (commandTokens[1] === 'list' || commandTokens[1] === 'show')) {
@@ -231,50 +178,13 @@ export function parseArgs(argv: readonly string[]): Invocation {
     return config === undefined ? invocation : { ...invocation, config };
   }
 
-  if (help) {
-    if (commandTokens.length > 0) {
-      if (commandTokens[0] === 'router' && commandTokens[1] === 'start') {
-        const routeFlags = new Set<string>();
-        for (const token of commandTokens.slice(2)) {
-          if (token === '--dry-run' || token === '--json') {
-            if (routeFlags.has(token)) invalidInput();
-            routeFlags.add(token);
-          } else if (token.startsWith('-')) invalidInput();
-        }
-      } else if (
-        !(commandTokens[0] === 'stop' && commandTokens[1] === 'check' && commandTokens.length === 2 && separator < 0)
-      )
-        invalidInput();
-    }
-    return { kind: 'help' };
-  }
   if (commandTokens[0] === 'stop' && commandTokens[1] === 'check') {
     if (commandTokens.length !== 2 || separator >= 0) invalidInput();
+    if (help) return { kind: 'help' };
     return config === undefined ? { kind: 'stop' } : { kind: 'stop', config };
   }
-  if (commandTokens[0] !== 'router' || commandTokens[1] !== 'start') invalidInput();
-
-  let dryRun = false;
-  let json = false;
-  const taskParts: string[] = [];
-  for (const token of commandTokens.slice(2)) {
-    if (token === '--dry-run') {
-      if (dryRun) invalidInput();
-      dryRun = true;
-    } else if (token === '--json') {
-      if (json) invalidInput();
-      json = true;
-    } else if (token.startsWith('-')) {
-      invalidInput();
-    } else {
-      taskParts.push(token);
-    }
-  }
-  taskParts.push(...taskTail);
-  if (taskParts.length !== 1 || taskParts[0]!.trim().length === 0) invalidInput();
-
-  const invocation: Invocation = { kind: 'route', task: taskParts[0]!, dryRun, json };
-  return config === undefined ? invocation : { ...invocation, config };
+  if (help && commandTokens.length === 0) return { kind: 'help' };
+  return invalidInput();
 }
 
 function readOptionalApiKey(runtime: Runtime): CredentialKeys {
@@ -313,107 +223,15 @@ function safeStopError(error: unknown, requestId: string | null, apiKey: Credent
   return result;
 }
 
-function emitJson(runtime: Runtime, value: Result | StopResult): void {
+function emitJson(runtime: Runtime, value: ErrorResult | StopResult): void {
   runtime.stdout(`${JSON.stringify(value)}\n`);
-}
-
-function selectedChoiceMismatch(result: SelectedResult): FailureDiagnostics | undefined {
-  const pair = result.evaluations.pair.answers.pair;
-  if (pair?.type === 'choice') {
-    const warning = labeledChoiceMismatch(pair, 0);
-    if (warning !== undefined) return warning;
-  }
-  const effort = result.evaluations.effort;
-  if ('kind' in effort) return undefined;
-  const answer = effort.answers.effort;
-  return answer?.type === 'choice' ? labeledChoiceMismatch(answer, 1) : undefined;
 }
 
 function emitChoiceMismatchWarning(runtime: Runtime, warning: FailureDiagnostics | undefined): void {
   if (warning !== undefined) runtime.stderr('agent-steward: choice_mismatch\n');
 }
 
-function jsonValue(value: unknown): string {
-  return JSON.stringify(value);
-}
-
-function formatEvaluation(name: string, evaluation: SelectedResult['evaluations']['pair']): string[] {
-  const answer = Object.values(evaluation.answers)[0];
-  const lines = [
-    `${name} evaluator model: ${jsonValue(evaluation.model)}`,
-    `${name} input tokens: ${evaluation.usage.input_tokens ?? 'not reported'}`,
-    `${name} output tokens: ${evaluation.usage.output_tokens ?? 'not reported'}`,
-  ];
-  if (answer?.type === 'choice') {
-    lines.push(`${name} probabilities: ${jsonValue(answer.probabilities)}`);
-    lines.push(`${name} confidence: ${answer.confidence}`);
-  }
-  return lines;
-}
-
-export function renderDecisionCard(result: SelectedResult): string {
-  const { selected, planned_command: command, evaluations } = result;
-  const lines = [
-    `request ID: ${jsonValue(result.request_id)}`,
-    `decision: selected`,
-    `tool: ${jsonValue(selected.tool)}`,
-    `provider: ${jsonValue(selected.provider)}`,
-    `model: ${jsonValue(selected.model)}`,
-    `thinking level: ${jsonValue(selected.thinking_level)}`,
-  ];
-  if (result.schema_version === 2) {
-    lines.push('billing configured/unverified: api', 'subscription quota: not applicable');
-  } else {
-    const { quota } = result;
-    lines.push(
-      `account: ${jsonValue(selected.quota_bucket)}`,
-      `quota source: ${jsonValue(quota.source)}`,
-      `snapshot status: ${quota.snapshot_status}`,
-      `pool: ${jsonValue(selected.quota_pool)}`,
-      `account status: ${quota.account_status}`,
-      `pool status: ${quota.pool_status}`,
-    );
-    const accountWindows = quota.windows.filter((window) => window.scope.type === 'account');
-    const poolWindows = quota.windows.filter((window) => window.scope.type === 'pool');
-    const appendWindows = (label: string, windows: typeof quota.windows): void => {
-      if (windows.length === 0) {
-        lines.push(`${label} remaining: unknown`);
-        lines.push(`${label} freshness: unknown`);
-        return;
-      }
-      for (const window of windows) {
-        const suffix = window.scope.type === 'pool' ? ` ${jsonValue(window.scope.pool_id)}` : '';
-        lines.push(
-          `${label}${suffix} remaining: ${window.status === 'known' ? `${window.remaining_percent}%` : 'unknown'}`,
-        );
-        lines.push(`${label}${suffix} reset at: ${jsonValue(window.reset_at)}`);
-        lines.push(`${label}${suffix} observed at: ${jsonValue(window.observed_at)}`);
-        lines.push(`${label}${suffix} valid until: ${jsonValue(window.valid_until)}`);
-        lines.push(
-          `${label}${suffix} freshness: ${window.status}${window.reason === null ? '' : ` (${window.reason})`}`,
-        );
-      }
-    };
-    appendWindows('account', accountWindows);
-    appendWindows('pool', poolWindows);
-  }
-
-  lines.push(...formatEvaluation('pair', evaluations.pair));
-  if ('kind' in evaluations.effort) {
-    lines.push(`fixed thinking level: ${jsonValue(evaluations.effort.level)}`);
-  } else {
-    lines.push(...formatEvaluation('effort', evaluations.effort));
-  }
-  lines.push(`planned command: ${command.display}`);
-  lines.push('runtime model/effort: unverified');
-  lines.push(
-    `authentication/account binding: unverified (${command.provider_selection === 'existing_settings' ? 'provider comes from existing settings' : 'provider selector is explicit'})`,
-  );
-  lines.push('The planned command is display-only; quoting does not authorize execution.');
-  return `${lines.join('\n')}\n`;
-}
-
-function decisionExitCode(result: Result | StopResult): number {
+function decisionExitCode(result: StopResult): number {
   if (result.decision === 'stop_decision') {
     switch (result.proposed_action.kind) {
       case 'approve_request':
@@ -426,33 +244,19 @@ function decisionExitCode(result: Result | StopResult): number {
         return 3;
     }
   }
-  switch (result.decision) {
-    case 'selected':
-      return 0;
-    case 'error':
-      return 1;
-  }
+  return 1;
 }
 
-async function logFailure(runtime: Runtime, failure: ErrorResult): Promise<void> {
-  try {
-    await runtime.logFailure?.(failure);
-  } catch {
-    runtime.stderr('agent-steward: launcher_log_unavailable\n');
-  }
-}
-
-async function emitError(
+function emitError(
   runtime: Runtime,
   error: unknown,
   requestId: string | null,
   apiKey: CredentialKeys,
-  humanRoute: boolean,
-): Promise<number> {
+  human: boolean,
+): number {
   const result = safeError(error, requestId, apiKey);
   emitJson(runtime, result);
-  if (humanRoute) runtime.stderr(`agent-steward: ${result.reason_code}\n`);
-  await logFailure(runtime, result);
+  if (human) runtime.stderr(`agent-steward: ${result.reason_code}\n`);
   return 1;
 }
 
@@ -494,13 +298,6 @@ async function readStopInput(
   return parsed.data;
 }
 
-function assertRoutePreflight(config: Awaited<ReturnType<typeof loadConfig>>): void {
-  const enabledTools = new Set(config.tools);
-  const candidates = config.candidates.filter((candidate) => enabledTools.has(candidate.tool));
-  if (candidates.length === 0 || candidates.length > 255) throw new StewardError('invalid_config');
-  for (const candidate of candidates) validateCandidateSyntax(candidate);
-}
-
 function relativeTime(timestamp: string, now: Date): string {
   const seconds = (Date.parse(timestamp) - now.getTime()) / 1000;
   if (Math.abs(seconds) < 1) return 'now';
@@ -521,7 +318,7 @@ function relativeTime(timestamp: string, now: Date): string {
 function renderQuota(buckets: Awaited<ReturnType<typeof inspectQuota>>, now: Date, color: boolean): string {
   const style = (text: string, code: number): string => (color ? `\u001b[${code}m${text}\u001b[0m` : text);
   if (buckets.length === 0) return `${style('No enabled subscription quota buckets.', 2)}\n`;
-  const displayLabel = (value: string): string => (/^[\w.-]+$/.test(value) ? value : jsonValue(value));
+  const displayLabel = (value: string): string => (/^[\w.-]+$/.test(value) ? value : JSON.stringify(value));
   const groups = buckets.map(({ bucket, status, windows }) => ({
     bucket,
     status,
@@ -642,27 +439,6 @@ export async function run(argv: readonly string[], runtime: Runtime): Promise<nu
     }
   }
 
-  if (invocation.kind === 'list' || invocation.kind === 'show') {
-    try {
-      const records = await readLedger(runtime);
-      if (invocation.kind === 'list') {
-        const listed = records.slice(0, invocation.limit);
-        if (invocation.json) runtime.stdout(`${JSON.stringify(listed)}\n`);
-        else if (listed.length > 0) runtime.stdout(formatLedgerRecords(listed, runtime.now()));
-      } else {
-        const record = records.find((record) => record.request_id === invocation.requestId);
-        if (record === undefined) {
-          runtime.stderr('agent-steward: not_found\n');
-          return 2;
-        }
-        runtime.stdout(invocation.json ? `${JSON.stringify(record)}\n` : `${JSON.stringify(record, null, 2)}\n`);
-      }
-      return 0;
-    } catch (error) {
-      return emitError(runtime, error, null, readOptionalApiKey(runtime), true);
-    }
-  }
-
   if (invocation.kind === 'stop-list' || invocation.kind === 'stop-show') {
     try {
       const records = await readStopLedger(runtime);
@@ -779,91 +555,16 @@ export async function run(argv: readonly string[], runtime: Runtime): Promise<nu
       return emitError(runtime, error, requestId, apiKey, !invocation.json);
     }
   }
-  if (invocation.kind === 'route') {
-    try {
-      const generated = runtime.newRequestId();
-      requestId = safeRequestId(generated, apiKey);
-      if (requestId === null) throw new StewardError('credential_detected');
-    } catch (error) {
-      return emitError(runtime, error, requestId, apiKey, !invocation.json);
-    }
-    if (!invocation.dryRun) {
-      if (invocation.json) return emitError(runtime, new StewardError('invalid_input'), requestId, apiKey, false);
-      if (!runtime.terminal.stdin || !runtime.terminal.stdout)
-        return emitError(runtime, new StewardError('interactive_terminal_required'), requestId, apiKey, true);
-      try {
-        assertLiveTask(invocation.task);
-      } catch (error) {
-        return emitError(runtime, error, requestId, apiKey, true);
-      }
-    }
-  }
-
-  let historyVersion: 1 | 2 = 1;
-  const recordEvent = async (
-    event: LedgerEventKind,
-    selected?: SelectedResult,
-    exitCode?: number,
-    failure?: ErrorResult,
-    warning?: FailureDiagnostics,
-  ): Promise<void> => {
-    if (requestId === null) return;
-    const diagnostics = failure?.diagnostics ?? warning;
-    if (selected !== undefined) historyVersion = selected.schema_version;
-    const common = {
-      request_id: requestId,
-      recorded_at: runtime.now().toISOString(),
-      event,
-      ...(selected === undefined ? {} : { usage: selected.evaluations.pair.usage }),
-      ...(exitCode === undefined ? {} : { exit_code: exitCode }),
-      ...(failure === undefined ? {} : { reason_code: failure.reason_code }),
-      ...(diagnostics === undefined ? {} : { diagnostics }),
-    };
-    if (selected?.schema_version === 2) {
-      await appendEvent(runtime, {
-        ...common,
-        schema_version: 2,
-        selected: {
-          tool: selected.selected.tool,
-          provider: selected.selected.provider,
-          model: selected.selected.model,
-          thinking_level: selected.selected.thinking_level,
-          billing: 'api',
-          quota_bucket: null,
-        },
-      });
-    } else if (selected?.schema_version === 1) {
-      await appendEvent(runtime, {
-        ...common,
-        schema_version: 1,
-        selected: {
-          tool: selected.selected.tool,
-          provider: selected.selected.provider,
-          model: selected.selected.model,
-          thinking_level: selected.selected.thinking_level,
-          quota_bucket: selected.selected.quota_bucket,
-        },
-      });
-    } else if (historyVersion === 2) {
-      await appendEvent(runtime, { ...common, schema_version: 2 });
-    } else {
-      await appendEvent(runtime, { ...common, schema_version: 1 });
-    }
-  };
-  let routeDecisionKnown = false;
-  const humanRoute = invocation.kind === 'route' && !invocation.json;
   let stage: FailureDiagnostics['stage'] = 'input';
   let stopInput: StopInput | undefined;
   try {
-    if (invocation.kind === 'stop') {
-      stopInput = await readStopInput(
-        runtime,
-        (id) => {
-          requestId = id;
-        },
-        apiKey,
-      );
-    }
+    stopInput = await readStopInput(
+      runtime,
+      (id) => {
+        requestId = id;
+      },
+      apiKey,
+    );
 
     stage = 'config';
     const config = await loadConfig(invocation.config, {
@@ -871,20 +572,6 @@ export async function run(argv: readonly string[], runtime: Runtime): Promise<nu
       cwd: runtime.cwd,
       readText: runtime.readText,
     });
-
-    let quota: Awaited<ReturnType<typeof loadQuota>> | undefined;
-    const routeNow = invocation.kind === 'route' ? runtime.now() : undefined;
-    if (invocation.kind === 'route') {
-      stage = 'preflight';
-      assertRoutePreflight(config);
-      stage = 'quota';
-      quota = await loadQuota(config, {
-        env: runtime.env,
-        readText: runtime.readText,
-        now: routeNow!,
-        diagnostic: (code) => runtime.stderr(`${DIAGNOSTICS[code] ?? 'agent-steward: quota_diagnostic'}\n`),
-      });
-    }
 
     let evaluator: ReturnType<typeof makeEvaluator> | undefined;
     const evaluate: Evaluate = async (state: unknown, questions: Questions) => {
@@ -906,118 +593,37 @@ export async function run(argv: readonly string[], runtime: Runtime): Promise<nu
     };
 
     stage = 'evaluation';
-    let result: Result | StopResult;
-    if (invocation.kind === 'route') {
-      result = await route({
-        task: invocation.task,
-        requestId: requestId!,
-        config,
-        quota: quota!,
-        evaluate,
-        now: routeNow!,
-      });
-    } else {
-      result = await assessStop(stopInput!, { thresholds: config.thresholds, evaluate, now: runtime.now() });
-    }
+    const result = await assessStop(stopInput, { thresholds: config.thresholds, evaluate, now: runtime.now() });
 
     stage = 'response';
-    if (invocation.kind === 'stop') {
-      let safeResult: StopResult;
-      try {
-        assertNoCredentials(result, apiKey);
-        const parsed = StopResultSchema.safeParse(result);
-        if (!parsed.success) throw new StewardError('invalid_response');
-        safeResult = parsed.data;
-      } catch (error) {
-        const safeFailure =
-          error instanceof StewardError && error.code === 'invalid_response'
-            ? error
-            : new StewardError('credential_detected');
-        safeResult = safeStopError(safeFailure, requestId, apiKey);
-      }
-      if (safeResult.decision === 'stop_decision' && safeResult.evaluation !== null) {
-        const waiting = safeResult.evaluation.answers.waiting_for;
-        if (waiting?.type === 'choice') emitChoiceMismatchWarning(runtime, labeledChoiceMismatch(waiting, 0));
-      }
-      emitJson(runtime, safeResult);
-      await recordStopHistory(runtime, safeResult, stopInput?.agent.tool);
-      return decisionExitCode(safeResult);
-    }
-
-    let safeResult: Result;
+    let safeResult: StopResult;
     try {
       assertNoCredentials(result, apiKey);
-      safeResult = result as Result;
-    } catch {
-      safeResult = errorResult(new StewardError('credential_detected'), safeRequestId(requestId, apiKey));
+      const parsed = StopResultSchema.safeParse(result);
+      if (!parsed.success) throw new StewardError('invalid_response');
+      safeResult = parsed.data;
+    } catch (error) {
+      const safeFailure =
+        error instanceof StewardError && error.code === 'invalid_response'
+          ? error
+          : new StewardError('credential_detected');
+      safeResult = safeStopError(safeFailure, requestId, apiKey);
     }
-    try {
-      assertNoCredentials(safeResult, apiKey);
-    } catch {
-      safeResult = errorResult(new StewardError('credential_detected'), null);
+    if (safeResult.decision === 'stop_decision' && safeResult.evaluation !== null) {
+      const waiting = safeResult.evaluation.answers.waiting_for;
+      if (waiting?.type === 'choice') emitChoiceMismatchWarning(runtime, labeledChoiceMismatch(waiting, 0));
     }
-
-    routeDecisionKnown = true;
-    const warning = safeResult.decision === 'selected' ? selectedChoiceMismatch(safeResult) : undefined;
-    emitChoiceMismatchWarning(runtime, warning);
-    if (!invocation.dryRun && safeResult.decision === 'selected') {
-      stage = 'launch';
-      const command = buildNativeLaunch(safeResult.planned_command, invocation.task);
-      const summary =
-        `agent-steward: requested tool=${jsonValue(safeResult.selected.tool)}; ` +
-        `provider requested/unverified: ${jsonValue(safeResult.selected.provider)}; ` +
-        `model requested/unverified: ${jsonValue(safeResult.selected.model)}; ` +
-        `thinking requested/unverified: ${jsonValue(safeResult.selected.thinking_level)}; ` +
-        (safeResult.schema_version === 2
-          ? 'billing configured/unverified: api; subscription quota: not applicable\n'
-          : `account requested/unverified: ${jsonValue(safeResult.selected.quota_bucket)}\n`);
-      assertNoCredentials(summary, apiKey);
-      runtime.stderr(summary);
-      await recordEvent('launched', safeResult, undefined, undefined, warning);
-      let exitCode: number;
-      try {
-        exitCode = await runtime.launch(command);
-      } catch {
-        const failure = new StewardError('launch_failed', { stage: 'launch' });
-        await recordEvent('launch-failed', undefined, undefined, safeError(failure, requestId, apiKey));
-        return emitError(runtime, failure, requestId, apiKey, true);
-      }
-      await recordEvent('exited', undefined, exitCode);
-      return exitCode;
-    }
-    if (safeResult.decision === 'selected') await recordEvent('dry-run', safeResult, undefined, undefined, warning);
-    else if (safeResult.decision === 'error') {
-      safeResult = { ...safeResult, diagnostics: { stage } };
-      safeResult = safeError(new StewardError(safeResult.reason_code, safeResult.diagnostics), requestId, apiKey);
-      await recordEvent('evaluation_failed', undefined, undefined, safeResult);
-    }
-    if (safeResult.decision === 'selected' && !invocation.json) {
-      runtime.stdout(renderDecisionCard(safeResult));
-    } else {
-      emitJson(runtime, safeResult);
-      if (safeResult.decision === 'error') {
-        if (humanRoute) runtime.stderr(`agent-steward: ${safeResult.reason_code}\n`);
-        await logFailure(runtime, safeResult);
-      }
-    }
+    emitJson(runtime, safeResult);
+    await recordStopHistory(runtime, safeResult, stopInput.agent.tool);
     return decisionExitCode(safeResult);
   } catch (error) {
     const failure = new StewardError(
       errorResult(error, requestId).reason_code,
       error instanceof StewardError && error.diagnostics !== undefined ? error.diagnostics : { stage },
     );
-    if (invocation.kind === 'stop') {
-      const safeResult = safeStopError(failure, requestId, apiKey);
-      emitJson(runtime, safeResult);
-      await recordStopHistory(runtime, safeResult, stopInput?.agent.tool);
-      return 1;
-    }
-    try {
-      if (!routeDecisionKnown)
-        await recordEvent('evaluation_failed', undefined, undefined, safeError(failure, requestId, apiKey));
-    } catch (ledgerError) {
-      return emitError(runtime, ledgerError, requestId, apiKey, humanRoute);
-    }
-    return emitError(runtime, failure, requestId, apiKey, humanRoute);
+    const safeResult = safeStopError(failure, requestId, apiKey);
+    emitJson(runtime, safeResult);
+    await recordStopHistory(runtime, safeResult, stopInput?.agent.tool);
+    return 1;
   }
 }

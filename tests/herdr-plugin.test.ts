@@ -560,8 +560,6 @@ test.skipIf(!pkg)(
       const adapterLink = join(plugin, 'agent-steward-herdr-adapter');
       assert.ok(lstatSync(adapterLink).isSymbolicLink());
       assert.equal(readlinkSync(adapterLink), '../../../../bin/agent-steward-herdr-adapter');
-      assert.ok(existsSync(join(pkg, 'share/agent-steward/herdr-plugins/agent-steward-launcher/herdr-plugin.toml')));
-      assert.ok(existsSync(join(pkg, 'share/agent-steward/herdr-plugins/agent-steward-launcher/dispatch.sh')));
       assert.equal(realpathSync(adapterLink), realpathSync(join(pkg, 'bin/agent-steward-herdr-adapter')));
       assert.ok(existsSync(entry));
       assert.ok(existsSync(main));

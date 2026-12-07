@@ -6,7 +6,7 @@ import { delimiter, join } from 'node:path';
 import { run } from '../src/cli.ts';
 import { createRuntime } from '../src/main.ts';
 import { renderDoctor } from '../src/doctor.ts';
-import { candidate, config } from './helpers.ts';
+import { config } from './helpers.ts';
 
 async function fixture(action: (root: string) => Promise<void>) {
   const root = await mkdtemp(join(tmpdir(), 'steward-doctor-'));
@@ -46,8 +46,8 @@ test('doctor text distinguishes all statuses with icons and keeps fields and fix
 test('doctor resolves actual executable permissions without executing tools or modifying files', async () => {
   await fixture(async (root) => {
     const configPath = join(root, 'config.json');
-    const toolPath = join(root, 'codex');
-    const contents = JSON.stringify(config());
+    const toolPath = join(root, 'agy');
+    const contents = JSON.stringify({ quota_buckets: ['antigravity'] });
     await writeFile(configPath, contents);
     await writeFile(toolPath, '#!/bin/sh\necho invoked > "$0.invoked"\n');
     const io = createRuntime();
@@ -62,7 +62,6 @@ test('doctor resolves actual executable permissions without executing tools or m
     };
     io.post = forbidden;
     io.httpGet = forbidden;
-    io.launch = forbidden;
     io.writeText = forbidden;
     io.appendText = forbidden;
     io.readStdin = forbidden;
@@ -75,11 +74,11 @@ test('doctor resolves actual executable permissions without executing tools or m
       assert.equal(await run(['--config', configPath, 'doctor', '--json'], io), expected);
       const report = JSON.parse(output.join(''));
       assert.equal(
-        report.checks.find((check: { id: string }) => check.id === 'executable.codex').status,
+        report.checks.find((check: { id: string }) => check.id === 'executable.agy').status,
         expected === 0 ? 'pass' : 'fail',
       );
     }
-    assert.deepEqual((await readdir(root)).sort(), ['codex', 'config.json']);
+    assert.deepEqual((await readdir(root)).sort(), ['agy', 'config.json']);
     assert.equal(await readFile(configPath, 'utf8'), contents);
     assert.doesNotMatch(output.join(''), /OpaqueFixtureSecret/);
   });
@@ -88,7 +87,7 @@ test('doctor resolves actual executable permissions without executing tools or m
 test('doctor skips executable lookup on unsafe PATH but still checks evaluator key', async () => {
   await fixture(async (root) => {
     const configPath = join(root, 'config.json');
-    await writeFile(configPath, JSON.stringify(config()));
+    await writeFile(configPath, JSON.stringify({ quota_buckets: ['antigravity'] }));
     for (const path of [undefined, '', 'relative', `${root}${delimiter}`, `${delimiter}${root}`]) {
       const io = createRuntime();
       io.env = { HOME: root, PATH: path };
@@ -108,7 +107,7 @@ test('doctor skips executable lookup on unsafe PATH but still checks evaluator k
   });
 });
 
-test('doctor reports invalid native candidate syntax and credential-safe schema fields', async () => {
+test('doctor reports invalid quota bucket and threshold schema fields', async () => {
   await fixture(async (root) => {
     const configPath = join(root, 'config.json');
     const io = createRuntime();
@@ -116,7 +115,7 @@ test('doctor reports invalid native candidate syntax and credential-safe schema 
     const output: string[] = [];
     io.stdout = (text) => output.push(text);
     for (const cfg of [
-      config({ candidates: [candidate({ provider: '--unsafe-option' })] }),
+      config({ quota_buckets: ['not-a-bucket'] }),
       config({ thresholds: { risky: 2, choiceConfidence: 0.45 } }),
     ]) {
       await writeFile(configPath, JSON.stringify(cfg));
@@ -124,7 +123,7 @@ test('doctor reports invalid native candidate syntax and credential-safe schema 
       assert.equal(await run(['doctor', '--config', configPath, '--json'], io), 1);
       const check = JSON.parse(output.join('')).checks[0];
       assert.equal(check.kind, 'schema');
-      if (cfg.thresholds.risky === 2) assert.deepEqual(check.fields, ['thresholds.risky']);
+      assert.deepEqual(check.fields, [cfg.thresholds.risky === 2 ? 'thresholds.risky' : 'quota_buckets.0']);
     }
   });
 });

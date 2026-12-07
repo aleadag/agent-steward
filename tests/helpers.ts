@@ -1,14 +1,11 @@
 import type {
   StopInput,
-  ApiSelectedResult,
   ApiCandidate,
   SubscriptionCandidate,
   SubscriptionQuotaFacts,
-  Candidate,
   ChoiceAnswer,
   Config,
   Evaluation,
-  QuotaFacts,
   QuotaWindow,
   Snapshot,
 } from '../src/contracts.ts';
@@ -36,9 +33,6 @@ export function candidate(
     model: 'gpt-astra-example',
     quota_bucket: 'codex',
     quota_pool: 'primary',
-    cost: 1,
-    capabilities: 'Illustrative coding model; not verified live',
-    thinking_levels: [{ id: 'low', description: 'Configured low effort' }],
     ...overrides,
   } as SubscriptionCandidate;
 }
@@ -50,42 +44,7 @@ export function apiCandidate(overrides: Partial<ApiCandidate> = {}): ApiCandidat
     billing: 'api',
     provider: 'deepseek',
     model: 'deepseek-v4-flash',
-    cost: 1,
-    capabilities: 'Synthetic bounded implementation capability',
-    thinking_levels: [{ id: 'default', description: 'Native default' }],
     ...overrides,
-  };
-}
-
-export function apiSelectedResult(): ApiSelectedResult {
-  return {
-    schema_version: 2,
-    request_id: 'api-request',
-    decision: 'selected',
-    selected: {
-      candidate_id: 'api-model',
-      tool: 'pi',
-      provider: 'deepseek',
-      model: 'deepseek-v4-flash',
-      thinking_level: 'default',
-      billing: 'api',
-      quota_bucket: null,
-      quota_pool: null,
-    },
-    quota: { status: 'not_applicable', reason: 'api_billed' },
-    planned_command: {
-      executable: 'pi',
-      args: ['--provider', 'deepseek', '--model', 'deepseek-v4-flash'],
-      display: "'pi' '--provider' 'deepseek' '--model' 'deepseek-v4-flash'",
-      syntax_validated: true,
-      runtime_selection: 'unverified',
-      authentication: 'unverified',
-      provider_selection: 'explicit_flag',
-    },
-    evaluations: {
-      pair: evaluation({ pair: choice({ 'api-model': 1 }) }),
-      effort: { kind: 'fixed', level: 'default' },
-    },
   };
 }
 
@@ -101,24 +60,9 @@ export function evaluation(answers: Evaluation['answers'] | Record<string, unkno
   return { model: 'jev-1.13.0', answers, usage: { input_tokens: 12, output_tokens: 3 } } as Evaluation;
 }
 
-export function quotaFacts(
-  candidate: Candidate,
-  overrides: Partial<SubscriptionQuotaFacts> | Record<string, unknown> = {},
-): SubscriptionQuotaFacts {
-  if (candidate.billing === 'api') throw new Error('Expected subscription candidate');
-  return {
-    source: candidate.quota_bucket,
-    quota_bucket: candidate.quota_bucket,
-    pool_id: candidate.quota_pool,
-    snapshot_status: 'missing',
-    account_status: 'unknown',
-    pool_status: 'unknown',
-    windows: [],
-    ...overrides,
-  } as SubscriptionQuotaFacts;
-}
-
-export function assertSubscriptionQuota(value: QuotaFacts | undefined): asserts value is SubscriptionQuotaFacts {
+export function assertSubscriptionQuota(
+  value: SubscriptionQuotaFacts | undefined,
+): asserts value is SubscriptionQuotaFacts {
   if (value === undefined || !('windows' in value)) throw new Error('Expected subscription quota');
 }
 

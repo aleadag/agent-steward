@@ -148,8 +148,8 @@ test('config diagnostics distinguish read, JSON and nested schema failures witho
     ['json', async () => '{private-content', undefined],
     [
       'schema',
-      jsonReader(config({ candidates: [{ ...config().candidates[0], cost: 'private-value' }] })),
-      ['candidates.0.cost'],
+      jsonReader(config({ candidates: [{ ...config().candidates[0], model: ['private-value'] }] })),
+      ['candidates.0.model'],
     ],
   ] as const) {
     await assert.rejects(loadConfig(undefined, { env: { HOME: '/isolated/home' }, cwd, readText }), (error) => {
@@ -189,17 +189,7 @@ test('invalid references and duplicate identities fail before returning config',
     config({ candidates: [configuredCandidate, configuredCandidate] }),
     config({ candidates: [configuredCandidate, { ...configuredCandidate, id: 'other', account_id: 'missing' }] }),
     config({ candidates: [configuredCandidate, { ...configuredCandidate, id: 'other', tool: 'unknown' }] }),
-    config({
-      candidates: [
-        {
-          ...config().candidates[0],
-          thinking_levels: [
-            { id: 'same', description: 'one' },
-            { id: 'same', description: 'two' },
-          ],
-        },
-      ],
-    }),
+    config({ quota_buckets: ['codex', 'codex'] }),
     config({ tools: ['codex', 'codex'] }),
   ];
   for (const raw of cases) await rejectsConfig(jsonReader(raw));

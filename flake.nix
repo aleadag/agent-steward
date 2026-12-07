@@ -109,8 +109,7 @@
           runHook preInstall
           mkdir -p "$out/lib/agent-steward/dist/src" "$out/lib/agent-steward/node_modules" \
             "$out/bin" "$out/share/agent-steward/skills/agent-steward" \
-            "$out/share/agent-steward/herdr-plugins/agent-steward-recover" \
-            "$out/share/agent-steward/herdr-plugins/agent-steward-launcher"
+            "$out/share/agent-steward/herdr-plugins/agent-steward-recover"
           cp -R "$TMPDIR/project/dist/src/." "$out/lib/agent-steward/dist/src/"
           mkdir -p "$out/lib/agent-steward/node_modules/zod"
           (
@@ -127,21 +126,12 @@
           cp herdr-plugins/agent-steward-recover/run.sh "$out/share/agent-steward/herdr-plugins/agent-steward-recover/run.sh"
           ln -s ../../../../bin/agent-steward-herdr-adapter \
             "$out/share/agent-steward/herdr-plugins/agent-steward-recover/agent-steward-herdr-adapter"
-          cp herdr-plugins/agent-steward-launcher/herdr-plugin.toml "$out/share/agent-steward/herdr-plugins/agent-steward-launcher/herdr-plugin.toml"
-          cp herdr-plugins/agent-steward-launcher/dispatch.sh "$out/share/agent-steward/herdr-plugins/agent-steward-launcher/dispatch.sh"
-          cp herdr-plugins/agent-steward-launcher/log-failure.sh "$out/share/agent-steward/herdr-plugins/agent-steward-launcher/log-failure.sh"
-          ln -s ../../../../bin/agent-steward-launcher-log \
-            "$out/share/agent-steward/herdr-plugins/agent-steward-launcher/agent-steward-launcher-log"
           makeWrapper "$out/lib/agent-steward/bun/bin/bun" "$out/bin/agent-steward" \
             --add-flags "$out/lib/agent-steward/dist/src/main.js" \
             --set AGENT_STEWARD_COMMAND "$out/bin/agent-steward" \
             --set AGENT_STEWARD_SHELL "${pkgs.runtimeShell}"
           makeWrapper "$out/lib/agent-steward/bun/bin/bun" "$out/bin/agent-steward-herdr-adapter" \
             --add-flags "$out/lib/agent-steward/dist/src/herdr-adapter/entry.js"
-          makeWrapper "$out/lib/agent-steward/bun/bin/bun" "$out/bin/agent-steward-launcher-log" \
-            --add-flags "$out/lib/agent-steward/dist/src/herdr-launcher-log.js"
-          makeWrapper "$out/lib/agent-steward/bun/bin/bun" "$out/bin/steward-spawn" \
-            --add-flags "$out/lib/agent-steward/dist/src/herdr-spawn.js"
           runHook postInstall
         '';
       };
@@ -150,10 +140,6 @@
         packages = {
           agent-steward = package;
           default = package;
-          steward-spawn = pkgs.runCommand "steward-spawn" { } ''
-            mkdir -p "$out/bin"
-            ln -s ${package}/bin/steward-spawn "$out/bin/steward-spawn"
-          '';
         };
         app = { type = "app"; program = "${package}/bin/agent-steward"; };
         checks = {
@@ -162,14 +148,6 @@
             pname = "agent-steward-full-suite";
             agentStewardTestScope = "full";
           };
-          steward-spawn = pkgs.runCommand "steward-spawn-check" {
-            nativeBuildInputs = [ pkgs.bun pkgs.bash pkgs.coreutils ];
-          } ''
-            bun ${./tests/steward-spawn.mjs} ${package}/bin/steward-spawn \
-              ${pkgs.bash}/bin/bash \
-              ${package}/share/agent-steward/herdr-plugins/agent-steward-launcher/dispatch.sh
-            touch "$out"
-          '';
           cache-graph = pkgs.runCommand "agent-steward-cache-graph" { } ''
             mkdir -p "$TMPDIR/graph"
             cp ${./bun.lock} "$TMPDIR/graph/bun.lock"

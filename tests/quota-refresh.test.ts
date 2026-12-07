@@ -2,23 +2,11 @@ import { test } from 'bun:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { dirname } from 'node:path';
-import { SnapshotSchema, StewardError } from '../src/contracts.ts';
+import { ConfigSchema, SnapshotSchema, StewardError } from '../src/contracts.ts';
 import type { QuotaBucket, SnapshotSource } from '../src/contracts.ts';
-import {
-  assertSubscriptionQuota,
-  apiCandidate,
-  candidate,
-  choice,
-  config,
-  evaluation,
-  recordingPost,
-  snapshot,
-  windowFact,
-} from './helpers.ts';
-import { makeEvaluator } from '../src/jev.ts';
-import { route } from '../src/routing.ts';
+import { assertSubscriptionQuota, apiCandidate, candidate, config, snapshot, windowFact } from './helpers.ts';
 import type { QuotaHttpGet, QuotaRefreshIO } from '../src/quota-refresh.ts';
-import { loadQuota } from '../src/quota.ts';
+import { inspectQuota, loadQuota } from '../src/quota.ts';
 import {
   authPath,
   fingerprint,
@@ -69,8 +57,12 @@ function codexAuth(access: string): string {
   return JSON.stringify({ auth_mode: 'chatgpt', tokens: { access_token: access, account_id: 'ignored' } });
 }
 
-function piAuth(provider: 'openai-codex' | 'xai', access: string, expiry = expires * 1000): string {
-  return JSON.stringify({ [provider]: { type: 'oauth', access, refresh: 'unused', expires: expiry } });
+function piAuth(access: string, expiry = expires * 1000): string {
+  return JSON.stringify({ xai: { type: 'oauth', access, refresh: 'unused', expires: expiry } });
+}
+
+function piCodexAuth(access: string, expiry = expires * 1000): string {
+  return JSON.stringify({ 'openai-codex': { type: 'oauth', access, refresh: 'unused', expires: expiry } });
 }
 
 function measured(overrides: Record<string, unknown> = {}) {
@@ -93,6 +85,7 @@ function billing(overrides: Record<string, unknown> = {}) {
 
 const quotaDir = '/home/.local/state/agent-steward/quota';
 const nativeAccess = jwt({ ...accountClaim, exp: expires });
+const piAccess = jwt({ ...accountClaim, sub: 'pi-user', exp: expires });
 const xaiAccess = jwt({ principal_id: 'principal', sub: 'ignored', exp: expires });
 
 function storedSnapshot(bucket: SnapshotSource, identity = 'acct'): string {
@@ -125,7 +118,7 @@ function refreshIO(
     [
       '/home/.pi/agent/auth.json',
       JSON.stringify({
-        'openai-codex': { type: 'oauth', access: nativeAccess, expires: expires * 1000 },
+        'openai-codex': { type: 'oauth', access: piAccess, expires: expires * 1000 },
         xai: { type: 'oauth', access: xaiAccess, expires: expires * 1000 },
       }),
     ],
@@ -450,7 +443,7 @@ test('refresh writes a private atomic snapshot without Jev or auth-store writes'
   assert.equal(files.has(temp), false);
 });
 
-test('refresh uses distinct Pi credentials, pinned headers, and XDG state paths', async () => {
+test('refresh uses per-store credentials, pinned headers, and XDG state paths', async () => {
   const { io, files, requests } = refreshIO(async (url) => ({
     status: 200,
     body: JSON.stringify(url.includes('grok.com') ? billing() : codexUsage(measured())),
@@ -469,7 +462,7 @@ test('refresh uses distinct Pi credentials, pinned headers, and XDG state paths'
     {
       url: 'https://chatgpt.com/backend-api/wham/usage',
       headers: {
-        Authorization: `Bearer ${nativeAccess}`,
+        Authorization: `Bearer ${piAccess}`,
         'ChatGPT-Account-Id': 'acct',
         Accept: 'application/json',
         'User-Agent': 'agent-steward-quota-refresh',
@@ -494,6 +487,62 @@ test('refresh uses distinct Pi credentials, pinned headers, and XDG state paths'
     assert.equal(saved.identity_fingerprint, createHash('sha256').update(`${bucket}:${identity}`).digest('hex'));
     assert.equal(saved.windows[0]?.remaining_percent, remaining);
   }
+});
+
+test('Codex quota entries can use both logins and keep their snapshots separate', async () => {
+  const { io, requests, files } = refreshIO();
+  io.env.CODEX_HOME = '/native';
+  files.set('/native/auth.json', codexAuth(nativeAccess));
+  const otherPiAccess = jwt({
+    'https://api.openai.com/auth': { chatgpt_account_id: 'pi-account' },
+    exp: expires,
+  });
+  files.set('/home/.pi/agent/auth.json', piCodexAuth(otherPiAccess));
+  const piEntry = { bucket: 'codex', auth_source: 'pi' };
+  const nativeEntry = { bucket: 'codex', auth_source: 'codex' };
+  const pi = ConfigSchema.parse({ quota_buckets: [piEntry] });
+  const native = ConfigSchema.parse({ quota_buckets: [nativeEntry] });
+  const both = ConfigSchema.parse({ quota_buckets: [piEntry, nativeEntry] });
+  const readIO = { ...io, now, diagnostic: () => {} };
+  assert.deepEqual(await refreshQuota(pi, io), { buckets: [{ bucket: 'pi_codex', status: 'written' }] });
+  assert.equal((await inspectQuota(native, readIO))[0]?.status, 'missing');
+  requests.length = 0;
+  assert.deepEqual(await refreshQuota(both, io), {
+    buckets: [
+      { bucket: 'pi_codex', status: 'written' },
+      { bucket: 'codex', status: 'written' },
+    ],
+  });
+  assert.deepEqual(
+    requests.map(({ headers }) => [headers.Authorization, headers['ChatGPT-Account-Id']]),
+    [
+      [`Bearer ${otherPiAccess}`, 'pi-account'],
+      [`Bearer ${nativeAccess}`, 'acct'],
+    ],
+  );
+  for (const [bucket, identity] of [
+    ['pi_codex', 'pi-account'],
+    ['codex', 'acct'],
+  ] as const) {
+    const saved = SnapshotSchema.parse(JSON.parse(files.get(`${quotaDir}/${bucket}.json`)!));
+    assert.equal(saved.source, bucket);
+    assert.equal(saved.identity_fingerprint, fingerprint(bucket, identity));
+  }
+  files.delete(`${quotaDir}/pi_codex.json`);
+  assert.equal((await inspectQuota(pi, readIO))[0]?.status, 'missing');
+  assert.equal((await inspectQuota(native, readIO))[0]?.status, 'loaded');
+});
+
+test('Codex quota reports auth instead of falling back when the selected login is unusable', async () => {
+  const { io, files, requests } = refreshIO();
+  const native = ConfigSchema.parse({ quota_buckets: [{ bucket: 'codex', auth_source: 'codex' }] });
+  const pi = ConfigSchema.parse({ quota_buckets: [{ bucket: 'codex', auth_source: 'pi' }] });
+  files.delete('/home/.codex/auth.json');
+  assert.deepEqual(await refreshQuota(native, io), { buckets: [{ bucket: 'codex', status: 'auth' }] });
+  files.set('/home/.codex/auth.json', codexAuth(nativeAccess));
+  files.set('/home/.pi/agent/auth.json', piCodexAuth(piAccess, 1));
+  assert.deepEqual(await refreshQuota(pi, io), { buckets: [{ bucket: 'pi_codex', status: 'auth' }] });
+  assert.deepEqual(requests, []);
 });
 
 test('disabled and unreferenced Antigravity buckets do not open files or sockets', async () => {
@@ -536,7 +585,7 @@ for (const bucket of ['codex', 'pi_codex', 'pi_xai'] as const) {
       const access = jwt({ ...accountClaim, principal_id: 'principal', exp: 1 });
       files.set(
         bucket === 'codex' ? '/home/.codex/auth.json' : '/home/.pi/agent/auth.json',
-        bucket === 'codex' ? codexAuth(access) : piAuth(bucket === 'pi_codex' ? 'openai-codex' : 'xai', access),
+        bucket === 'codex' ? codexAuth(access) : bucket === 'pi_codex' ? piCodexAuth(access) : piAuth(access),
       );
       assert.deepEqual(await refreshQuota(refreshConfig([bucket]), io), { buckets: [{ bucket, status: 'auth' }] });
       assert.deepEqual(requests, []);
@@ -597,9 +646,10 @@ for (const [label, httpGet, status] of failureResponses) {
 }
 
 for (const bucket of ['codex', 'pi_codex'] as const) {
+  const token = bucket === 'codex' ? nativeAccess : piAccess;
   for (const [label, id] of [
-    ['access token', nativeAccess],
-    ['embedded access token', `reserve-${nativeAccess}-weekly`],
+    ['access token', token],
+    ['embedded access token', `reserve-${token}-weekly`],
     ['recognizable credential', `password =\n${'A'.repeat(20)}`],
     ['account identity', 'acct'],
     ['embedded account identity', 'reserve-acct-weekly'],
@@ -642,7 +692,7 @@ for (const bucket of ['codex', 'pi_codex'] as const) {
     ['email', 'private@example.com'],
     ['embedded email', 'reserve-private@example.com-weekly'],
   ] as const) {
-    test(`${bucket} keeps ${label} out of snapshots, loaded quota, route output, and Jev bodies`, async () => {
+    test(`${bucket} keeps ${label} out of snapshots and loaded quota`, async () => {
       const { io, files } = refreshIO(async () => ({
         status: 200,
         body: JSON.stringify({
@@ -653,29 +703,16 @@ for (const bucket of ['codex', 'pi_codex'] as const) {
       const configuration = refreshConfig([bucket]);
       const refreshed = await refreshQuota(configuration, io);
       const quota = await loadQuota(configuration, { ...io, now, diagnostic: () => {} });
-      const { post, requests } = recordingPost(evaluation({ pair: choice({ 'candidate-0': 1 }) }));
-      const selected = await route({
-        task: 'Review the parser',
-        requestId: 'privacy-regression',
-        now,
-        config: configuration,
-        quota,
-        evaluate: makeEvaluator({ model: 'jev-1.13.0', apiKey: 'unit-key-not-live', post }),
-      });
-      assert.equal(requests.length, 1);
       for (const [boundary, text] of [
         ['snapshot', files.get(`${quotaDir}/${bucket}.json`) ?? ''],
         ['loaded quota', JSON.stringify([...quota.values()])],
-        ['route output', JSON.stringify(selected)],
-        ['Jev body', requests[0]!.body],
       ] as const) {
         assert.equal(text.includes(id), false, `${boundary} exposed ${label}`);
       }
       assert.deepEqual(refreshed, { buckets: [{ bucket, status: 'malformed' }] });
       assert.equal(files.has(`${quotaDir}/${bucket}.json`), false);
-      assert.ok(selected.schema_version === 1);
-      assert.equal(selected.quota.snapshot_status, 'missing');
-      assert.equal(selected.quota.account_status, 'unknown');
+      assert.equal(quota.get('candidate-0')?.snapshot_status, 'missing');
+      assert.equal(quota.get('candidate-0')?.account_status, 'unknown');
     });
   }
 }
@@ -923,16 +960,18 @@ test('native Codex rejects expired or unusable credentials without returning ide
   }
 });
 
-test('Pi Codex uses its own bucket fingerprint and only the requested OAuth entry', () => {
+test('Pi Codex and Pi xAI use only their explicitly selected entries', () => {
   const access = jwt({ ...accountClaim, exp: expires });
   const text = JSON.stringify({
     'openai-codex': { type: 'oauth', access, expires: expires * 1000 },
-    xai: { type: 'oauth', access: jwt({ sub: 'wrong' }), expires: expires * 1000 },
+    xai: { type: 'oauth', access: jwt({ sub: 'wrong' }), expires: 1 },
   });
   assert.deepEqual(readPiAuth(text, 'openai-codex', now), {
     access,
-    fingerprint: createHash('sha256').update('pi_codex:acct').digest('hex'),
+    fingerprint: fingerprint('pi_codex', 'acct'),
   });
+  assert.deepEqual(readPiAuth(text, 'xai', now), { status: 'auth' });
+  assert.deepEqual(readPiAuth(piCodexAuth(access), 'xai', now), { status: 'auth' });
 });
 
 test('Pi xAI prefers principal_id and falls back to sub without exposing either', () => {
@@ -944,14 +983,14 @@ test('Pi xAI prefers principal_id and falls back to sub without exposing either'
     [{ sub: 'subject' }, 'subject'],
   ] as const) {
     const access = jwt(claims);
-    assert.deepEqual(readPiAuth(piAuth('xai', access), 'xai', now), {
+    assert.deepEqual(readPiAuth(piAuth(access), 'xai', now), {
       access,
       fingerprint: createHash('sha256').update(`pi_xai:${identity}`).digest('hex'),
     });
   }
 });
 
-test('Pi rejects either expired timestamp, invalid OAuth entries, and missing identities', () => {
+test('Pi rejects expired timestamps, invalid OAuth entries, and missing identities', () => {
   const access = jwt({ sub: 'subject', exp: expires });
   for (const text of [
     'not json',
@@ -961,22 +1000,21 @@ test('Pi rejects either expired timestamp, invalid OAuth entries, and missing id
     JSON.stringify({ xai: { type: 'api_key', access, expires: expires * 1000 } }),
     JSON.stringify({ xai: { type: 'oauth', access } }),
     JSON.stringify({ xai: { type: 'oauth', access, expires: 'future' } }),
-    piAuth('openai-codex', access),
-    piAuth('xai', ''),
-    piAuth('xai', 'not-a-jwt'),
-    piAuth('xai', access, 0),
-    piAuth('xai', access, now.getTime()),
-    piAuth('xai', jwt({ sub: 'subject', exp: now.getTime() / 1000 })),
-    piAuth('xai', jwt({ sub: 'subject', exp: 0 })),
-    piAuth('xai', jwt({ sub: 'subject', exp: 'future' })),
-    piAuth('xai', jwt({ sub: 'subject', exp: null })),
-    piAuth('xai', jwt({ exp: expires })),
-    piAuth('xai', jwt({ principal_id: '', sub: ' ' })),
+    piCodexAuth(access),
+    piAuth(''),
+    piAuth('not-a-jwt'),
+    piAuth(access, 0),
+    piAuth(access, now.getTime()),
+    piAuth(jwt({ sub: 'subject', exp: now.getTime() / 1000 })),
+    piAuth(jwt({ sub: 'subject', exp: 0 })),
+    piAuth(jwt({ sub: 'subject', exp: 'future' })),
+    piAuth(jwt({ sub: 'subject', exp: null })),
+    piAuth(jwt({ exp: expires })),
+    piAuth(jwt({ principal_id: '', sub: ' ' })),
   ]) {
     assert.deepEqual(readPiAuth(text, 'xai', now), { status: 'auth' });
   }
-  assert.deepEqual(readPiAuth(piAuth('openai-codex', access), 'openai-codex', now), { status: 'auth' });
-  assert.deepEqual(readPiAuth(piAuth('xai', access), 'xai', new Date(NaN)), { status: 'auth' });
+  assert.deepEqual(readPiAuth(piAuth(access), 'xai', new Date(NaN)), { status: 'auth' });
   assert.deepEqual(readCodexAuth(codexAuth(jwt({ ...accountClaim, exp: expires })), new Date(NaN)), {
     status: 'auth',
   });

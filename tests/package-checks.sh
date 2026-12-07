@@ -11,9 +11,7 @@ case "${1:-}" in
       tests/agy-protocol.test.ts
       tests/agy-quota.test.ts
       tests/approval.test.ts
-      tests/api-routing.test.ts
       tests/bun-cache.test.ts
-      tests/commands.test.ts
       tests/config.test.ts
       tests/contracts.test.ts
       tests/evaluator-config.test.ts
@@ -22,12 +20,10 @@ case "${1:-}" in
       tests/jev.test.ts
       tests/limits.test.ts
       tests/native-route.test.ts
-      tests/policy-check.test.ts
       tests/privacy.test.ts
       tests/quota.test.ts
       tests/response-details.test.ts
       tests/retry.test.ts
-      tests/routing.test.ts
       tests/triage.test.ts
     )
     timing=0

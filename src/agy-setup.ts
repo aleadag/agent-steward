@@ -3,7 +3,7 @@ import { dirname, isAbsolute, join } from 'node:path';
 import type { Stats } from 'node:fs';
 import { z } from 'zod';
 import { agyAuthPath } from './agy-auth.ts';
-import { shellQuote } from './commands.ts';
+import { shellQuote } from './shell.ts';
 import { StewardError } from './contracts.ts';
 import { assertByteLength, assertJsonDepth } from './limits.ts';
 

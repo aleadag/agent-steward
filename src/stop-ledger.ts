@@ -1,7 +1,7 @@
 import path from 'node:path';
 import { z } from 'zod';
 import { ErrorResultSchema, FailureDiagnosticsSchema, StewardError, StopResultSchema } from './contracts.ts';
-import type { LedgerRuntime } from './ledger.ts';
+import type { LedgerRuntime } from './ledger-io.ts';
 import { assertNoCredentials, configuredApiKeys } from './privacy.ts';
 
 const ToolSchema = z.enum(['codex', 'pi', 'agy']);

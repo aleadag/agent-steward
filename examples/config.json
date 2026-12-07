@@ -1,48 +1,9 @@
 {
-  "tools": ["codex", "pi", "agy"],
-  "candidates": [
-    {
-      "id": "astra-codex-example",
-      "tool": "codex",
-      "provider": "openai",
-      "model": "gpt-astra-example",
-      "quota_bucket": "codex",
-      "quota_pool": "primary",
-      "cost": 1,
-      "capabilities": "Illustrative coding model through Codex; not verified live",
-      "thinking_levels": [
-        { "id": "low", "description": "Configured low effort" }
-      ]
-    },
-    {
-      "id": "astra-pi-example",
-      "tool": "pi",
-      "provider": "openai-codex",
-      "model": "gpt-astra-example",
-      "quota_bucket": "pi_codex",
-      "quota_pool": "primary",
-      "cost": 1,
-      "capabilities": "Illustrative coding model through Pi; not verified live",
-      "thinking_levels": [
-        { "id": "low", "description": "Configured low effort" }
-      ]
-    },
-    {
-      "id": "gemini-agy-example",
-      "tool": "agy",
-      "provider": "google",
-      "model": "gemini-3.8-flash",
-      "quota_bucket": "antigravity",
-      "quota_pool": "gemini",
-      "cost": 1,
-      "capabilities": "Illustrative Gemini model through agy; not verified live",
-      "thinking_levels": [
-        { "id": "low", "description": "Brief reasoning for straightforward tasks" },
-        { "id": "medium", "description": "Balanced reasoning for routine coding" },
-        { "id": "high", "description": "Deeper reasoning for complex coding" }
-      ]
-    }
+  "quota_buckets": [
+    { "bucket": "codex", "auth_source": "codex" },
+    { "bucket": "codex", "auth_source": "pi" },
+    { "bucket": "xai" },
+    { "bucket": "antigravity" }
   ],
-  "evaluator": { "provider": "typesafe", "model": "jev-1.13.0" },
-  "thresholds": { "risky": 0.6, "choiceConfidence": 0.45 }
+  "evaluator": { "provider": "typesafe" }
 }

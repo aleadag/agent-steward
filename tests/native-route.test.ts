@@ -1,15 +1,12 @@
 import assert from 'node:assert/strict';
 import { test } from 'bun:test';
 import { nativeRoute } from '../src/native-route.ts';
-import { buildCommand } from '../src/commands.ts';
 import { candidate } from './helpers.ts';
 
 for (const tool of ['codex', 'pi', 'agy'] as const) {
   test(`${tool} route identity matches effective native selectors`, () => {
     const value = candidate({ tool, provider: 'one', model: 'model-example' });
     const route = nativeRoute(value);
-    assert.equal(route.provider_selection, tool === 'agy' ? 'existing_settings' : 'explicit_flag');
-    assert.equal(buildCommand(value, 'low').provider_selection, route.provider_selection);
     assert.equal(route.identity, JSON.stringify([tool, tool === 'agy' ? null : 'one', 'model-example']));
     assert.notEqual(route.identity, nativeRoute({ ...value, model: 'other-model' }).identity);
     if (tool === 'agy') {

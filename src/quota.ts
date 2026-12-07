@@ -5,7 +5,7 @@ import type {
   SubscriptionCandidate,
   Config,
   Diagnostic,
-  QuotaFacts,
+  SubscriptionQuotaFacts,
   QuotaWindow,
   QuotaWindowFact,
   ReadText,
@@ -108,23 +108,29 @@ function summaryStatus(windows: readonly QuotaWindowFact[]): 'known' | 'unknown'
   return windows.length > 0 && windows.every((window) => window.status === 'known') ? 'known' : 'unknown';
 }
 
+export function quotaBuckets(config: Config): QuotaBucket[] {
+  if (config.quota_buckets !== undefined) return config.quota_buckets;
+  const enabled = new Set(config.tools);
+  return [
+    ...new Set(
+      config.candidates
+        .filter(
+          (candidate): candidate is SubscriptionCandidate =>
+            enabled.has(candidate.tool) && candidate.billing === 'subscription',
+        )
+        .map((candidate) => candidate.quota_bucket),
+    ),
+  ];
+}
+
 export async function inspectQuota(
   config: Config,
   io: { env: QuotaEnv; readText: ReadText; now: Date; diagnostic: Diagnostic },
 ) {
   if (!Number.isFinite(io.now.getTime())) throw new StewardError('invalid_input');
   const now = io.now.toISOString();
-  const enabled = new Set(config.tools);
-  const buckets = new Set(
-    config.candidates
-      .filter(
-        (candidate): candidate is SubscriptionCandidate =>
-          enabled.has(candidate.tool) && candidate.billing === 'subscription',
-      )
-      .map((candidate) => candidate.quota_bucket),
-  );
   const result = [];
-  for (const bucket of buckets) {
+  for (const bucket of quotaBuckets(config)) {
     const loaded = await readSnapshot(bucket, io.env, io.readText, io.diagnostic);
     const windows =
       loaded.status === 'loaded'
@@ -146,23 +152,20 @@ export async function loadQuota(
     now: Date;
     diagnostic: Diagnostic;
   },
-): Promise<Map<string, QuotaFacts>> {
+): Promise<Map<string, SubscriptionQuotaFacts>> {
   const nowMilliseconds = io.now.getTime();
   if (!Number.isFinite(nowMilliseconds)) throw new StewardError('invalid_input');
   const now = io.now.toISOString();
 
   const enabled = new Set(config.tools);
+  const buckets = new Set(quotaBuckets(config));
   const cache = new Map<string, Promise<SnapshotLoad>>();
-  const result = new Map<string, QuotaFacts>();
+  const result = new Map<string, SubscriptionQuotaFacts>();
 
   for (const candidate of config.candidates) {
-    if (!enabled.has(candidate.tool)) continue;
-    if (candidate.billing === 'api') {
-      result.set(candidate.id, { status: 'not_applicable', reason: 'api_billed' });
-      continue;
-    }
-
+    if (!enabled.has(candidate.tool) || candidate.billing !== 'subscription') continue;
     const bucket = candidate.quota_bucket;
+    if (!buckets.has(bucket)) continue;
     let loaded = cache.get(bucket);
     if (loaded === undefined) {
       loaded = readSnapshot(bucket, io.env, io.readText, io.diagnostic);

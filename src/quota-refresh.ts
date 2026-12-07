@@ -1,10 +1,10 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { dirname, isAbsolute, join } from 'node:path';
 import { SnapshotSchema, StewardError } from './contracts.ts';
-import type { Config, QuotaBucket, QuotaWindow, ReadText, SnapshotSource, SubscriptionCandidate } from './contracts.ts';
+import type { Config, QuotaBucket, QuotaWindow, ReadText, SnapshotSource } from './contracts.ts';
 import { assertByteLength, assertJsonDepth } from './limits.ts';
 import { assertNoCredentials } from './privacy.ts';
-import { quotaFile } from './quota.ts';
+import { quotaBuckets, quotaFile } from './quota.ts';
 import { compareRfc3339Timestamps } from './timestamps.ts';
 import { agyPaths } from './agy-setup.ts';
 import type { AgyPaths } from './agy-setup.ts';
@@ -17,6 +17,7 @@ type HttpSnapshotSource = Exclude<SnapshotSource, 'antigravity'>;
 type AuthFailure = { status: 'auth' };
 type MappedWindows = { windows: QuotaWindow[] } | { status: 'malformed' };
 type AuthEnv = { CODEX_HOME?: string; PI_CODING_AGENT_DIR?: string; HOME?: string };
+type PiProvider = 'openai-codex' | 'xai';
 
 const windowSchema = SnapshotSchema.shape.windows.element;
 const timestampSchema = windowSchema.shape.reset_at;
@@ -83,7 +84,7 @@ export function readCodexAuth(
 
 export function readPiAuth(
   text: string,
-  provider: 'openai-codex' | 'xai',
+  provider: PiProvider,
   now: Date,
 ): { access: string; fingerprint: string } | AuthFailure {
   const auth = record(parseRecord(text)?.[provider]);
@@ -91,17 +92,14 @@ export function readPiAuth(
     return { status: 'auth' };
   const claims = tokenClaims(auth.access, now, false);
   if (claims === null) return { status: 'auth' };
-  const identity =
-    provider === 'openai-codex'
-      ? codexIdentity(claims)
-      : nonempty(claims.principal_id)
-        ? claims.principal_id
-        : claims.sub;
+  const identity = piIdentity(claims, provider);
   if (!nonempty(identity)) return { status: 'auth' };
-  return {
-    access: auth.access,
-    fingerprint: fingerprint(provider === 'openai-codex' ? 'pi_codex' : 'pi_xai', identity),
-  };
+  return { access: auth.access, fingerprint: fingerprint(provider === 'xai' ? 'pi_xai' : 'pi_codex', identity) };
+}
+
+function piIdentity(claims: Record<string, unknown>, provider: PiProvider): unknown {
+  if (provider === 'openai-codex') return codexIdentity(claims);
+  return nonempty(claims.principal_id) ? claims.principal_id : claims.sub;
 }
 
 export function authPath(kind: 'codex' | 'pi', env: AuthEnv): string {
@@ -208,17 +206,13 @@ type RefreshStatus = 'written' | 'unsupported' | 'auth' | 'fetch' | 'malformed';
 
 // Identity survives expiry solely to invalidate another login's snapshot. It never
 // authorizes a request; the public auth readers still gate every HTTP call.
-function credentialIdentity(bucket: HttpSnapshotSource, text: string): string | null {
+function credentialIdentity(text: string, store: 'codex' | 'pi', piProvider: PiProvider): string | null {
   const auth = parseRecord(text);
-  const access =
-    bucket === 'codex'
-      ? record(auth?.tokens)?.access_token
-      : record(auth?.[bucket === 'pi_codex' ? 'openai-codex' : 'xai'])?.access;
+  const access = store === 'codex' ? record(auth?.tokens)?.access_token : record(auth?.[piProvider])?.access;
   if (!nonempty(access)) return null;
   const claims = decodeClaims(access);
   if (claims === null) return null;
-  const identity =
-    bucket === 'pi_xai' ? (nonempty(claims.principal_id) ? claims.principal_id : claims.sub) : codexIdentity(claims);
+  const identity = store === 'codex' ? codexIdentity(claims) : piIdentity(claims, piProvider);
   return nonempty(identity) ? identity : null;
 }
 
@@ -286,23 +280,16 @@ export async function refreshQuota(
 ): Promise<{ buckets: { bucket: QuotaBucket; status: RefreshStatus }[] }> {
   const now = io.now();
   if (!Number.isFinite(now.getTime())) throw new StewardError('invalid_input');
-  const enabled = new Set(config.tools);
-  const buckets = new Set(
-    config.candidates
-      .filter(
-        (candidate): candidate is SubscriptionCandidate =>
-          enabled.has(candidate.tool) && candidate.billing === 'subscription',
-      )
-      .map((candidate) => candidate.quota_bucket),
-  );
   const result: { bucket: QuotaBucket; status: RefreshStatus }[] = [];
-  for (const bucket of buckets) {
+  for (const bucket of quotaBuckets(config)) {
     if (bucket === 'antigravity') {
       result.push({ bucket, status: await refreshAgy(io) });
       continue;
     }
     const dest = quotaFile(io.env, bucket);
-    const path = authPath(bucket === 'codex' ? 'codex' : 'pi', io.env);
+    const store = bucket === 'codex' ? 'codex' : 'pi';
+    const piProvider = bucket === 'pi_xai' ? 'xai' : 'openai-codex';
+    const path = authPath(store, io.env);
     let text: string;
     try {
       text = await io.readText(path);
@@ -310,12 +297,9 @@ export async function refreshQuota(
       result.push({ bucket, status: 'auth' });
       continue;
     }
-    const identity = credentialIdentity(bucket, text);
+    const identity = credentialIdentity(text, store, piProvider);
     const identityFingerprint = identity === null ? null : fingerprint(bucket, identity);
-    const auth =
-      bucket === 'codex'
-        ? readCodexAuth(text, now)
-        : readPiAuth(text, bucket === 'pi_codex' ? 'openai-codex' : 'xai', now);
+    const auth = store === 'codex' ? readCodexAuth(text, now) : readPiAuth(text, piProvider, now);
     if ('status' in auth || identity === null) {
       await invalidatePrevious(dest, identityFingerprint, io);
       result.push({ bucket, status: 'auth' });
@@ -336,7 +320,7 @@ export async function refreshQuota(
         windows: mapped.windows,
       });
       // Provider labels are untrusted: reject identity substrings and any email
-      // separator before they can reach disk, routing output, or Jev state.
+      // separator before they can reach disk or quota output.
       if (snapshot.windows.some(({ id }) => id?.includes(identity) || id?.includes('@')))
         throw new StewardError('credential_detected');
       // A schema-validated snapshot always serializes to a string.

@@ -185,7 +185,7 @@ test.skipIf(!pkg)(
   60000,
 );
 
-test.skipIf(!pkg)('installed native renewal and incomplete pools feed an offline injected route', async () => {
+test.skipIf(!pkg)('installed native renewal retains complete quota pools for offline inspection', async () => {
   let context: { home: string; state: string; snapshot: string; config: string } | undefined;
   fixture((f) => {
     assert.equal(f.command(['quota', 'setup', 'agy']).status, 0);
@@ -208,7 +208,6 @@ test.skipIf(!pkg)('installed native renewal and incomplete pools feed an offline
   assert.ok(context && pkg);
   const { loadQuota } = await import(pathToFileURL(join(pkg, 'lib/agent-steward/dist/src/quota.js')).href);
   const { ConfigSchema } = await import(pathToFileURL(join(pkg, 'lib/agent-steward/dist/src/contracts.js')).href);
-  const { route } = await import(pathToFileURL(join(pkg, 'lib/agent-steward/dist/src/routing.js')).href);
   const raw = JSON.parse(context.config);
   raw.candidates.push({ ...raw.candidates[0], id: 'third', quota_pool: 'third_party' });
   const cfg = ConfigSchema.parse(raw);
@@ -226,19 +225,4 @@ test.skipIf(!pkg)('installed native renewal and incomplete pools feed an offline
   assert.equal(reads, 1);
   assert.equal(facts.get('gemini').pool_status, 'known');
   assert.equal(facts.get('third').pool_status, 'unknown');
-  const routed = await route({
-    task: 'offline fixture',
-    requestId: 'offline-request',
-    now: new Date(),
-    config: cfg,
-    quota: facts,
-    evaluate: async () => ({
-      model: 'fixture',
-      answers: { pair: { type: 'choice', choice: 'gemini', confidence: 1, probabilities: { gemini: 1, third: 0 } } },
-      usage: {},
-    }),
-  });
-  assert.equal(routed.selected.candidate_id, 'gemini');
-  assert.equal(routed.quota.pool_status, 'known');
-  assert.equal(reads, 1);
 });

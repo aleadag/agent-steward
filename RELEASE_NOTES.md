@@ -1,12 +1,10 @@
 # Unreleased
 
+- Removed built-in model selection, `router start/list/show`, and the route-only Herdr launcher and `steward-spawn` helper. Use Semantic Router separately. Existing route history files are untouched. Stop assessment/history, Herdr recovery and approval, and quota collection remain available. Configure `quota_buckets` directly or keep the legacy quota mappings; see [configuration](README.md#configuration).
+
 - Removed `evaluator.type`. Configure the System One evaluator with `provider` and optional `model`; existing configs must remove `type`. Provider endpoints, credentials, model defaults, and legacy `jev.model` support are unchanged. See [configuration](README.md#configuration).
 
 - Long-running agents can regain a bounded API-retry budget without finishing their entire task. After a confirmed recovery delivery, the optional Herdr adapter can confirm that the same agent is still working with an unchanged state sequence after one configurable wait. Set `recovery_reset_after_seconds` in the plugin's `targets.json` (default 60). This uses no screen or Jev polling and preserves quota, manual-handoff, uncertain-delivery and cancellation protections. Reported activity is not proof of successful work; see the [recovery policy and limits](README.md#optional-herdr-adapter-not-activated).
-
-- Route to explicitly configured API-paid candidates with any supported launcher using `billing: "api"`; omitted billing remains subscription-based. Soft preferences spend suitable on-pace subscription capacity first, then API, then over-budget subscription capacity. Capability fit is best-effort and an eligible candidate is always chosen. Authentication stays with the native tool; no API balance collection or dollar-budget enforcement is added. See [API-paid candidates](README.md#api-paid-candidates).
-
-- API-selected previews and lifecycle history use version 2 with configured/unverified billing and subscription quota marked not applicable. Subscription version-1 output and route-error versions remain unchanged. New readers accept mixed history; downgrade requires private backup/archive/restore of both ledger rotations and legacy config. See [local route history](README.md#local-route-history). A bounded opt-in synthetic evaluator recipe is available separately; ordinary tests make no paid calls. Claude Code and configurable tool registration remain future work.
 
 - Inspect weekly quota pacing directly in `quota show`, with red `↑` indicators for usage ahead of an even weekly budget and green `↓` indicators for usage behind it. Remaining quota uses whole percentages; pacing keeps one decimal, and percentage/reset/capture columns stay aligned. Standard terminal colors highlight quota levels and stale measurements; redirected output, `NO_COLOR`, and `TERM=dumb` stay plain. JSON output is unchanged. See [show captured quota](README.md#show-captured-quota).
 

@@ -32,6 +32,16 @@ const ProbabilityRecordSchema = z
 
 const ToolSchema = z.enum(['codex', 'pi', 'agy']);
 export const QuotaBucketSchema = z.enum(['codex', 'pi_codex', 'pi_xai', 'antigravity']);
+const QuotaBucketEntrySchema = z
+  .discriminatedUnion('bucket', [
+    z.strictObject({ bucket: z.literal('codex'), auth_source: z.enum(['codex', 'pi']) }),
+    z.strictObject({ bucket: z.literal('xai') }),
+    z.strictObject({ bucket: z.literal('antigravity') }),
+  ])
+  .transform((entry): z.infer<typeof QuotaBucketSchema> => {
+    if (entry.bucket === 'codex') return entry.auth_source === 'pi' ? 'pi_codex' : 'codex';
+    return entry.bucket === 'xai' ? 'pi_xai' : 'antigravity';
+  });
 export const SnapshotSourceSchema = z.enum(['codex', 'pi_codex', 'pi_xai', 'antigravity']);
 const QuotaSourceSchema = SnapshotSourceSchema;
 const ApprovalContextObjectSchema = z.custom<Record<string, unknown>>(
@@ -41,38 +51,30 @@ const ApprovalContextObjectSchema = z.custom<Record<string, unknown>>(
     !Array.isArray(value) &&
     (Object.getPrototypeOf(value) === Object.prototype || Object.getPrototypeOf(value) === null),
 );
-const ThinkingLevelSchema = z.strictObject({ id: text, description: text });
 const CandidateCommonSchema = z.strictObject({
   id: text,
   tool: ToolSchema,
   provider: text,
   model: text,
-  cost: z.number().finite().positive(),
-  capabilities: text,
-  thinking_levels: z
-    .array(ThinkingLevelSchema)
-    .min(1)
-    .max(255)
-    .superRefine((levels, context) => {
-      const ids = new Set<string>();
-      levels.forEach((level, index) => {
-        if (ids.has(level.id)) context.addIssue({ code: 'custom', path: [index, 'id'], message: 'Duplicate level ID' });
-        ids.add(level.id);
-      });
-    }),
+  // Accepted only for compatibility with configs written before routing was removed.
+  cost: z.unknown().optional(),
+  capabilities: z.unknown().optional(),
+  thinking_levels: z.unknown().optional(),
 });
 
-const CandidateSchema = z.preprocess(
-  (value) => (isRecord(value) && !Object.hasOwn(value, 'billing') ? { ...value, billing: 'subscription' } : value),
-  z.discriminatedUnion('billing', [
-    CandidateCommonSchema.extend({
-      billing: z.literal('subscription'),
-      quota_bucket: QuotaBucketSchema,
-      quota_pool: text,
-    }),
-    CandidateCommonSchema.extend({ billing: z.literal('api') }),
-  ]),
-);
+const CandidateSchema = z
+  .preprocess(
+    (value) => (isRecord(value) && !Object.hasOwn(value, 'billing') ? { ...value, billing: 'subscription' } : value),
+    z.discriminatedUnion('billing', [
+      CandidateCommonSchema.extend({
+        billing: z.literal('subscription'),
+        quota_bucket: QuotaBucketSchema,
+        quota_pool: text,
+      }),
+      CandidateCommonSchema.extend({ billing: z.literal('api') }),
+    ]),
+  )
+  .transform(({ cost: _cost, capabilities: _capabilities, thinking_levels: _levels, ...mapping }) => mapping);
 
 export const EvaluatorConfigSchema = z
   .strictObject({
@@ -88,8 +90,15 @@ export const EvaluatorConfigSchema = z
 
 export const ConfigSchema = z
   .strictObject({
-    tools: z.array(ToolSchema).refine((tools) => new Set(tools).size === tools.length),
-    candidates: z.array(CandidateSchema),
+    tools: z
+      .array(ToolSchema)
+      .refine((tools) => new Set(tools).size === tools.length)
+      .default([]),
+    candidates: z.array(CandidateSchema).default([]),
+    quota_buckets: z
+      .array(z.union([QuotaBucketSchema, QuotaBucketEntrySchema]))
+      .refine((buckets) => new Set(buckets).size === buckets.length)
+      .optional(),
     jev: z
       .strictObject({
         model: text.default('jev-1.13.0'),
@@ -276,52 +285,8 @@ export const SubscriptionQuotaFactsSchema = z.strictObject({
   pool_status: z.enum(['known', 'unknown']),
   windows: z.array(QuotaWindowFactSchema),
 });
-export const ApiQuotaFactsSchema = z.strictObject({
-  status: z.literal('not_applicable'),
-  reason: z.literal('api_billed'),
-});
-const PlannedCommandSchema = z.strictObject({
-  executable: ToolSchema,
-  args: z.array(z.string()),
-  display: z.string(),
-  syntax_validated: z.literal(true),
-  runtime_selection: z.literal('unverified'),
-  authentication: z.literal('unverified'),
-  provider_selection: z.enum(['explicit_flag', 'existing_settings']),
-});
-const SubscriptionSelectedResultSchema = z.strictObject({
-  schema_version: z.literal(1),
-  request_id: text,
-  decision: z.literal('selected'),
-  selected: z.strictObject({
-    candidate_id: text,
-    tool: ToolSchema,
-    provider: text,
-    model: text,
-    thinking_level: text,
-    quota_bucket: QuotaBucketSchema,
-    quota_pool: text,
-  }),
-  quota: SubscriptionQuotaFactsSchema,
-  planned_command: PlannedCommandSchema,
-  evaluations: z.strictObject({
-    pair: EvaluationSchema,
-    effort: z.union([EvaluationSchema, z.strictObject({ kind: z.literal('fixed'), level: text })]),
-  }),
-});
-const ApiSelectedResultSchema = SubscriptionSelectedResultSchema.extend({
-  schema_version: z.literal(2),
-  selected: SubscriptionSelectedResultSchema.shape.selected.extend({
-    billing: z.literal('api'),
-    quota_bucket: z.null(),
-    quota_pool: z.null(),
-  }),
-  quota: ApiQuotaFactsSchema,
-});
-const SelectedResultSchema = z.union([SubscriptionSelectedResultSchema, ApiSelectedResultSchema]);
-
 export const FailureDiagnosticsSchema = z.strictObject({
-  stage: z.enum(['input', 'config', 'preflight', 'quota', 'credentials', 'evaluation', 'response', 'launch']),
+  stage: z.enum(['input', 'config', 'quota', 'credentials', 'evaluation', 'response']),
   kind: z
     .enum([
       'read',
@@ -362,12 +327,9 @@ export const ErrorResultSchema = z.strictObject({
     'invalid_input',
     'invalid_config',
     'missing_credentials',
-    'quota_exhausted',
     'credential_detected',
     'invalid_response',
     'evaluation_failed',
-    'interactive_terminal_required',
-    'launch_failed',
   ]),
   message: z.string(),
   diagnostics: FailureDiagnosticsSchema.optional(),
@@ -527,32 +489,22 @@ const StopDecisionResultSchema = z
 const StopErrorResultSchema = ErrorResultSchema.extend({ schema_version: z.literal(2) });
 export const StopResultSchema = z.union([StopDecisionResultSchema, StopErrorResultSchema]);
 
-export const ResultSchema = z.union([SelectedResultSchema, ErrorResultSchema]);
-
 export type Config = z.infer<typeof ConfigSchema>;
 export type QuotaBucket = z.infer<typeof QuotaBucketSchema>;
 export type SnapshotSource = z.infer<typeof SnapshotSourceSchema>;
 export type Candidate = Config['candidates'][number];
 export type SubscriptionCandidate = Extract<Candidate, { billing: 'subscription' }>;
 export type ApiCandidate = Extract<Candidate, { billing: 'api' }>;
-export type ThinkingLevel = Candidate['thinking_levels'][number];
 export type Snapshot = z.infer<typeof SnapshotSchema>;
 export type QuotaWindow = Snapshot['windows'][number];
 export type StopInput = z.infer<typeof StopInputSchema>;
 export type SubscriptionQuotaFacts = z.infer<typeof SubscriptionQuotaFactsSchema>;
-export type ApiQuotaFacts = z.infer<typeof ApiQuotaFactsSchema>;
-export type QuotaFacts = SubscriptionQuotaFacts | ApiQuotaFacts;
 export type QuotaWindowFact = z.infer<typeof QuotaWindowFactSchema>;
-export type PlannedCommand = z.infer<typeof PlannedCommandSchema>;
-export type SubscriptionSelectedResult = z.infer<typeof SubscriptionSelectedResultSchema>;
-export type ApiSelectedResult = z.infer<typeof ApiSelectedResultSchema>;
-export type SelectedResult = z.infer<typeof SelectedResultSchema>;
 export type ErrorResult = z.infer<typeof ErrorResultSchema>;
 export type ChoiceAnswer = z.infer<typeof ChoiceAnswerSchema>;
 export type NoulAnswer = z.infer<typeof NoulAnswerSchema>;
 export type Evaluation = z.infer<typeof EvaluationSchema>;
 export type StopResult = z.infer<typeof StopResultSchema>;
-export type Result = z.infer<typeof ResultSchema>;
 export type Tool = z.infer<typeof ToolSchema>;
 export type QuotaSource = z.infer<typeof QuotaSourceSchema>;
 
@@ -580,12 +532,9 @@ const ERROR_MESSAGES: Record<ErrorCode, string> = {
   invalid_input: 'Input is invalid.',
   invalid_config: 'Configuration is invalid.',
   missing_credentials: 'Required credentials are missing.',
-  quota_exhausted: 'All enabled candidates have exhausted quota.',
   credential_detected: 'Recognizable credential material was found.',
   invalid_response: 'Evaluator response is invalid.',
   evaluation_failed: 'Evaluation failed.',
-  interactive_terminal_required: 'Interactive terminal input and output are required.',
-  launch_failed: 'Agent launch failed or its outcome is uncertain.',
 };
 
 export function errorResult(error: unknown, requestId: string | null): ErrorResult {

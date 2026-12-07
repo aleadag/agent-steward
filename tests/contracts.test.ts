@@ -1,37 +1,21 @@
 import { test } from 'bun:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
-import type { ErrorCode, StopResult } from '../src/contracts.ts';
+import type { StopResult } from '../src/contracts.ts';
 import {
   ConfigSchema,
-  ResultSchema,
+  ErrorResultSchema,
   SnapshotSchema,
   StopInputSchema,
   StewardError,
   errorResult,
 } from '../src/contracts.ts';
 import * as contractExports from '../src/contracts.ts';
-import { apiSelectedResult, stopInput, candidate, config, evaluation, snapshot, windowFact } from './helpers.ts';
+import { stopInput, candidate, config, evaluation, snapshot, windowFact } from './helpers.ts';
 
 type StopDecision = Extract<StopResult, { decision: 'stop_decision' }>;
 
 const validWindow = windowFact({ type: 'account' });
-
-test('API route results are explicitly versioned and cannot contain subscription quota', () => {
-  const result = apiSelectedResult();
-  assert.deepEqual(ResultSchema.parse(result), result);
-  for (const invalid of [
-    { ...result, schema_version: 1 },
-    { ...result, schema_version: 3 },
-    { ...result, selected: { ...result.selected, billing: 'subscription' } },
-    { ...result, selected: { ...result.selected, quota_bucket: 'pi_codex' } },
-    { ...result, selected: { ...result.selected, quota_pool: 'primary' } },
-    { ...result, quota: { status: 'unknown', reason: 'api_billed' } },
-    { ...result, quota: { ...result.quota, windows: [] } },
-    { ...result, api_key: 'not-a-real-key' },
-  ])
-    assert.equal(ResultSchema.safeParse(invalid).success, false);
-});
 
 test('config schema is strict, preserves configured text, and defaults only documented settings', () => {
   const { evaluator: _evaluator, thresholds: _thresholds, ...raw } = config();
@@ -60,13 +44,16 @@ test('config schema is strict, preserves configured text, and defaults only docu
   assert.equal(ConfigSchema.safeParse({ ...config(), candidates: [candidate({ model: null })] }).success, false);
 });
 
-test('config requires finite positive cost on each candidate', () => {
-  assert.equal(ConfigSchema.safeParse(config({ candidates: [candidate({ cost: 1 })] })).success, true);
-  assert.equal(ConfigSchema.safeParse(config({ candidates: [candidate({ cost: 2 })] })).success, true);
-  const { cost: _cost, ...withoutCost } = candidate();
-  assert.equal(ConfigSchema.safeParse(config({ candidates: [withoutCost] })).success, false);
-  for (const cost of [0, -1, Number.NaN, Number.POSITIVE_INFINITY, '1', null, undefined]) {
-    assert.equal(ConfigSchema.safeParse(config({ candidates: [candidate({ cost })] })).success, false, String(cost));
+test('legacy quota mappings do not require routing metadata', () => {
+  const mapping = candidate();
+  const legacy = {
+    ...mapping,
+    cost: 1,
+    capabilities: 'Legacy model description',
+    thinking_levels: [{ id: 'low', description: 'Legacy effort' }],
+  };
+  for (const configured of [mapping, legacy]) {
+    assert.deepEqual(ConfigSchema.parse({ tools: ['codex'], candidates: [configured] }).candidates, [mapping]);
   }
 });
 
@@ -126,7 +113,7 @@ test('snapshot requires identity_fingerprint and optional window cadence', () =>
   }
 });
 
-test('config schema rejects duplicate IDs, invalid references, invalid numbers, and 256 levels', () => {
+test('config schema rejects duplicate IDs, invalid references, and invalid thresholds', () => {
   const duplicateAccount = config({
     accounts: [
       { id: 'same', source: 'codex' },
@@ -135,21 +122,8 @@ test('config schema rejects duplicate IDs, invalid references, invalid numbers, 
   });
   const duplicateCandidate = config({ candidates: [candidate(), candidate({ id: 'codex-astra' })] });
   const badRef = config({ candidates: [candidate({ account_id: 'unknown' })] });
-  const duplicateLevel = config({
-    candidates: [
-      candidate({
-        thinking_levels: [
-          { id: 'low', description: 'a' },
-          { id: 'low', description: 'b' },
-        ],
-      }),
-    ],
-  });
-  for (const value of [duplicateAccount, duplicateCandidate, badRef, duplicateLevel])
+  for (const value of [duplicateAccount, duplicateCandidate, badRef])
     assert.equal(ConfigSchema.safeParse(value).success, false);
-
-  const levels = Array.from({ length: 256 }, (_, index) => ({ id: `level-${index}`, description: `Level ${index}` }));
-  assert.equal(ConfigSchema.safeParse(config({ candidates: [candidate({ thinking_levels: levels })] })).success, false);
   for (const value of [-0.01, 1.01, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
     assert.equal(
       ConfigSchema.safeParse(config({ thresholds: { risky: value, choiceConfidence: 0.45 } })).success,
@@ -159,26 +133,20 @@ test('config schema rejects duplicate IDs, invalid references, invalid numbers, 
   assert.equal(ConfigSchema.safeParse(config({ candidates: [candidate({ id: '   ' })] })).success, false);
 });
 
-test('checked-in example parses and keeps its three illustrative tool/provider pairs distinct', async () => {
+test('quota buckets can be configured without model mappings', async () => {
   const raw = JSON.parse(await readFile(new URL('../examples/config.json', import.meta.url), 'utf8'));
   const parsed = ConfigSchema.parse(raw);
-  assert.equal(parsed.candidates.length, 3);
-  assert.deepEqual(
-    parsed.candidates.map((candidate) => {
-      assert.ok(candidate.billing === 'subscription');
-      const { tool, provider, quota_bucket, model } = candidate;
-      return { tool, provider, quota_bucket, model };
-    }),
-    [
-      { tool: 'codex', provider: 'openai', quota_bucket: 'codex', model: 'gpt-astra-example' },
-      { tool: 'pi', provider: 'openai-codex', quota_bucket: 'pi_codex', model: 'gpt-astra-example' },
-      { tool: 'agy', provider: 'google', quota_bucket: 'antigravity', model: 'gemini-3.8-flash' },
-    ],
+  assert.deepEqual(parsed.quota_buckets, ['codex', 'pi_codex', 'pi_xai', 'antigravity']);
+  assert.deepEqual(parsed.candidates, []);
+  assert.equal(ConfigSchema.safeParse({ quota_buckets: ['codex', 'codex'] }).success, false);
+  assert.equal(
+    ConfigSchema.safeParse({ quota_buckets: ['pi_codex', { bucket: 'codex', auth_source: 'pi' }] }).success,
+    false,
   );
-  assert.deepEqual(
-    parsed.candidates.map(({ thinking_levels }) => thinking_levels.map(({ id }) => id)),
-    [['low'], ['low'], ['low', 'medium', 'high']],
-  );
+  assert.equal(ConfigSchema.safeParse({ quota_buckets: [{ bucket: 'codex' }] }).success, false);
+  assert.equal(ConfigSchema.safeParse({ quota_buckets: [{ bucket: 'codex', auth_source: 'auto' }] }).success, false);
+  assert.equal(ConfigSchema.safeParse({ quota_buckets: [{ bucket: 'xai', auth_source: 'codex' }] }).success, false);
+  assert.equal(ConfigSchema.safeParse({ quota_buckets: ['unknown'] }).success, false);
 });
 
 test('snapshot contract validates strict fields, RFC3339 timestamps, ranges, and order', () => {
@@ -368,110 +336,6 @@ test('stop example parses as a version-2 observation with episode-matched retry 
   assert.equal(parsed.automatic_approval_forbidden, false);
 });
 
-test('result contract accepts selected and error envelopes, but rejects retired approval envelopes', () => {
-  const selected = {
-    schema_version: 1,
-    request_id: 'route-1',
-    decision: 'selected',
-    selected: {
-      candidate_id: 'codex-astra',
-      tool: 'codex',
-      provider: 'openai',
-      model: 'gpt-astra-example',
-      thinking_level: 'low',
-      quota_bucket: 'codex',
-      quota_pool: 'primary',
-    },
-    quota: {
-      source: 'codex',
-      quota_bucket: 'codex',
-      pool_id: 'primary',
-      snapshot_status: 'loaded',
-      account_status: 'known',
-      pool_status: 'unknown',
-      windows: [],
-    },
-    planned_command: {
-      executable: 'codex',
-      args: ['--model', 'gpt-astra-example'],
-      display: 'codex --model gpt-astra-example',
-      syntax_validated: true,
-      runtime_selection: 'unverified',
-      authentication: 'unverified',
-      provider_selection: 'existing_settings',
-    },
-    evaluations: {
-      pair: evaluation({
-        candidate: { type: 'choice', choice: 'codex-astra', probabilities: { 'codex-astra': 1 }, confidence: 0.8 },
-      }),
-      effort: { kind: 'fixed', level: 'low' },
-    },
-  };
-  assert.equal(ResultSchema.safeParse(selected).success, true);
-  for (const key of ['selected', 'quota'] as const) {
-    assert.equal(
-      ResultSchema.safeParse({ ...selected, [key]: { ...selected[key], account_id: 'shared' } }).success,
-      false,
-    );
-    assert.equal(
-      ResultSchema.safeParse({ ...selected, [key]: { ...selected[key], quota_bucket: undefined } }).success,
-      false,
-    );
-  }
-  assert.equal(
-    ResultSchema.safeParse({
-      ...selected,
-      quota: {
-        ...selected.quota,
-        windows: [{ ...validWindow, id: 'primary', cadence: 'weekly', status: 'known', reason: null }],
-      },
-    }).success,
-    true,
-  );
-  const approvalResult = {
-    schema_version: 1,
-    request_id: 'request-1',
-    evaluation: evaluation({}),
-    decision: 'approve',
-    reason_code: 'low_risk',
-    waiting_for: 'approve_command',
-    waiting_confidence: 0.9,
-    risk_probability: 0.2,
-  };
-  const local = {
-    schema_version: 1,
-    request_id: 'request-2',
-    decision: 'manual_review',
-    reason_code: 'insufficient_context',
-    waiting_for: null,
-    waiting_confidence: null,
-    risk_probability: null,
-    evaluation: null,
-  };
-  const error = {
-    schema_version: 1,
-    request_id: null,
-    decision: 'error',
-    reason_code: 'invalid_config',
-    message: 'Configuration is invalid.',
-  };
-  for (const value of [selected, error]) assert.equal(ResultSchema.safeParse(value).success, true);
-  for (const value of [approvalResult, local]) assert.equal(ResultSchema.safeParse(value).success, false);
-  assert.equal(ResultSchema.safeParse({ ...local, risk_probability: 0 }).success, false);
-  assert.equal(ResultSchema.safeParse({ ...approvalResult, unknown: true }).success, false);
-  assert.equal(ResultSchema.safeParse({ ...error, reason_code: 'made_up' }).success, false);
-
-  const missingRequiredFields = [
-    (({ planned_command: _plannedCommand, ...value }) => value)(selected),
-    (({ message: _message, ...value }) => value)(error),
-  ];
-  for (const value of missingRequiredFields) assert.equal(ResultSchema.safeParse(value).success, false);
-
-  for (const value of [selected, approvalResult, local, error]) {
-    assert.equal(ResultSchema.safeParse({ ...value, schema_version: 2 }).success, false);
-  }
-});
-
 test('error envelopes expose only catalogued messages and safe codes', () => {
   const value = errorResult(new StewardError('invalid_config'), 'request-3');
   assert.deepEqual(value, {
@@ -486,22 +350,6 @@ test('error envelopes expose only catalogued messages and safe codes', () => {
   assert.equal(unknown.reason_code, 'evaluation_failed');
   assert.equal(unknown.message, 'Evaluation failed.');
   assert.equal(unknown.message.includes('secret-token'), false);
-});
-
-test('live-launch errors use fixed credential-free schema-1 envelopes', () => {
-  const expectedMessages: [ErrorCode, string][] = [
-    ['interactive_terminal_required', 'Interactive terminal input and output are required.'],
-    ['launch_failed', 'Agent launch failed or its outcome is uncertain.'],
-  ];
-
-  for (const [code, message] of expectedMessages) {
-    const result = errorResult(new StewardError(code), 'req');
-    const parsed = ResultSchema.parse(result);
-    assert.equal(parsed.schema_version, 1);
-    assert.ok(parsed.decision === 'error');
-    assert.equal(parsed.reason_code, code);
-    assert.equal(parsed.message, message);
-  }
 });
 
 test('stop input agent.tool accepts any nonempty Herdr agent string', () => {
@@ -530,7 +378,7 @@ test('stop input agent.tool accepts any nonempty Herdr agent string', () => {
   }
 });
 
-test('routing rejects arbitrary Herdr agent labels in tools and candidates', () => {
+test('legacy quota mappings reject arbitrary Herdr agent labels in tools and candidates', () => {
   assert.equal(ConfigSchema.safeParse(config({ tools: ['claude'] })).success, false);
   assert.equal(ConfigSchema.safeParse(config({ candidates: [candidate({ tool: 'claude' })] })).success, false);
 });
@@ -786,6 +634,6 @@ test('version-2 stop results enforce action, reason, classification, and metric 
     risk_probability: 0.1,
     evaluation: evaluation({}),
   };
-  assert.equal(ResultSchema.safeParse(version1Approval).success, false);
+  assert.equal(ErrorResultSchema.safeParse(version1Approval).success, false);
   assert.equal(StopResultSchema.safeParse(version1Approval).success, false);
 });

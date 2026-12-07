@@ -8,14 +8,6 @@ default:
 run *args:
     nix run path:. --no-update-lock-file -- "$@"
 
-# List recent routing decisions (accepts --limit and --json).
-router-list *args:
-    nix run path:. --no-update-lock-file -- router list "$@"
-
-# Inspect a routing decision (accepts --json).
-router-show request_id *args:
-    nix run path:. --no-update-lock-file -- router show "$@"
-
 # Inspect saved quota snapshots.
 quota-show *args:
     nix run path:. --no-update-lock-file -- quota show "$@"

@@ -47,7 +47,7 @@ export async function quotaResetHint(
     const candidate = subscriptions[0]!;
     const facts = await loadQuota({ ...config, candidates: [candidate] }, { ...io, diagnostic: () => {} });
     const quota = facts.get(candidate.id);
-    if (quota === undefined || !('windows' in quota)) return null;
+    if (quota === undefined) return null;
     const windows = quota.windows;
     if (windows.length === 0 || windows.some((window) => window.status !== 'known')) return null;
     const exhausted = windows.filter((window) => window.remaining_percent === 0);
