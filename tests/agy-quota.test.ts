@@ -35,6 +35,21 @@ test('incomplete pools are omitted, not represented by one known limit', () => {
   delete quota['3p-weekly'];
   assert.deepEqual(mapAgyQuota(quota, agyObserved), { status: 'malformed' });
 });
+test('expired third-party windows do not discard a fresh Gemini pool', () => {
+  const quota = agyQuota();
+  for (const id of ['3p-5h', '3p-weekly']) {
+    quota[id] = { remaining_fraction: 0.5, reset_time: '2026-10-02T11:00:00Z', reset_in_seconds: 0 };
+  }
+  const result = mapAgyQuota(quota, agyObserved);
+  assert.ok('windows' in result);
+  assert.deepEqual(
+    result.windows.map((window) => window.id),
+    ['gemini-5h', 'gemini-weekly'],
+  );
+
+  delete quota['gemini-weekly'];
+  assert.deepEqual(mapAgyQuota(quota, agyObserved), { status: 'malformed' });
+});
 test('invalid present measurements fail rather than clamp or invent allowance', () => {
   for (const value of [-1, 1.1, NaN, Infinity, '1', null]) {
     const quota = agyQuota();
@@ -51,11 +66,16 @@ test('resets use valid absolute time or bounded relative fallback and cap validi
   assert.ok('windows' in result);
   assert.equal(result.windows[0]?.reset_at, '2026-10-02T12:01:00.000Z');
   assert.equal(result.windows[0]?.valid_until, '2026-10-02T12:01:00.000Z');
-  for (const seconds of [0, -1, Infinity, Number.MAX_VALUE]) {
+  for (const seconds of [-1, Infinity, Number.MAX_VALUE]) {
     quota['gemini-5h'] = { remaining_fraction: 1, reset_in_seconds: seconds };
     assert.deepEqual(mapAgyQuota(quota, agyObserved), { status: 'malformed' });
   }
-  quota['gemini-5h'] = { remaining_fraction: 1, reset_time: '2020-01-01T00:00:00Z' };
-  assert.deepEqual(mapAgyQuota(quota, agyObserved), { status: 'malformed' });
+  quota['gemini-5h'] = { remaining_fraction: 1, reset_in_seconds: 0 };
+  const expired = mapAgyQuota(quota, agyObserved);
+  assert.ok('windows' in expired);
+  assert.deepEqual(
+    expired.windows.map((window) => window.id),
+    ['3p-5h', '3p-weekly'],
+  );
   assert.deepEqual(mapAgyQuota(agyQuota(), 'invalid'), { status: 'malformed' });
 });

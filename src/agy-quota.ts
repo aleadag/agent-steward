@@ -55,6 +55,8 @@ export function mapAgyQuota(quota: unknown, observedAt: string): { windows: Quot
         if (!Number.isFinite(time) || Math.abs(time) > 8.64e15) return malformed;
         reset = new Date(time).toISOString();
       }
+      // AGY can retain expired windows for one pool alongside fresh limits for another.
+      if (compareRfc3339Timestamps(reset, observedAt) <= 0) continue;
       const hour = new Date(Date.parse(observedAt) + 3600_000).toISOString();
       const validUntil = compareRfc3339Timestamps(reset, hour) < 0 ? reset : hour;
       const parsed = windowSchema.safeParse({
