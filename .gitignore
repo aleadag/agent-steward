@@ -4,6 +4,7 @@
 *.db
 .beads-credential-key
 .beads/proxieddb/
+/.beads/PRIME.md
 *.gate.lock*
 node_modules/
 temp/
