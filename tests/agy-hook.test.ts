@@ -2,6 +2,7 @@ import { test } from 'bun:test';
 import assert from 'node:assert/strict';
 import { runAgyHook } from '../src/agy-hook.ts';
 import type { AgyCapture, AgyHookIO } from '../src/agy-hook.ts';
+import { mapAgyQuota } from '../src/agy-quota.ts';
 import { agyObserved, agyQuota } from './agy-helpers.ts';
 
 function hookIO(overrides: Partial<AgyHookIO> = {}) {
@@ -41,6 +42,31 @@ test('hook captures whitelisted quota while preserving original renderer bytes',
   assert.deepEqual(rendererInputs, [input]);
   assert.deepEqual(captures, [{ requestId: 'request-a', observedAt: agyObserved, quota: agyQuota() }]);
   assert.equal(JSON.stringify(captures).includes('synthetic-secret'), false);
+});
+test('a missing reset leaves the pool unknown without discarding a separate complete pool', async () => {
+  const { io, captures } = hookIO();
+  const quota = agyQuota();
+  quota['3p-5h'] = { remaining_fraction: 0.5 };
+  await runAgyHook(JSON.stringify({ quota }), io);
+  const result = mapAgyQuota(captures[0]?.quota, agyObserved);
+  assert.ok('windows' in result);
+  assert.deepEqual(
+    result.windows.map(({ id }) => id),
+    ['gemini-5h', 'gemini-weekly'],
+  );
+
+  delete quota['gemini-weekly'];
+  await runAgyHook(JSON.stringify({ quota }), io);
+  assert.deepEqual(mapAgyQuota(captures[1]?.quota, agyObserved), { status: 'malformed' });
+});
+test('the hook does not turn invalid supplied resets into missing fields', async () => {
+  for (const reset of [{ reset_time: 'invalid-reset' }, { reset_in_seconds: 'invalid-reset' }]) {
+    const { io, captures } = hookIO();
+    const quota = { ...agyQuota(), '3p-5h': { remaining_fraction: 0.5, ...reset } };
+    await runAgyHook(JSON.stringify({ quota }), io);
+    assert.deepEqual(mapAgyQuota(captures[0]?.quota, agyObserved), { status: 'malformed' });
+    assert.equal(JSON.stringify(captures).includes('invalid-reset'), false);
+  }
 });
 test('normal sessions render without passive captures', async () => {
   const { io, captures, rendererInputs } = hookIO({ captureRequest: null });

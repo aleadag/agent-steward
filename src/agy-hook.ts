@@ -29,11 +29,17 @@ export async function runAgyHook(input: string, io: AgyHookIO): Promise<AgyHookR
           const bucket = raw[key];
           const clean: Record<string, unknown> = {};
           if (bucket && typeof bucket === 'object' && !Array.isArray(bucket)) {
-            for (const field of ['remaining_fraction', 'reset_in_seconds']) {
-              if (typeof bucket[field] === 'number' && Number.isFinite(bucket[field])) clean[field] = bucket[field];
+            const fraction = bucket.remaining_fraction;
+            if (typeof fraction === 'number' && Number.isFinite(fraction)) clean.remaining_fraction = fraction;
+            // Preserve the distinction between a missing reset and an invalid supplied reset.
+            if ('reset_in_seconds' in bucket) {
+              const seconds = bucket.reset_in_seconds;
+              clean.reset_in_seconds = typeof seconds === 'number' && Number.isFinite(seconds) ? seconds : null;
             }
-            const reset = SnapshotSchema.shape.windows.element.shape.reset_at.safeParse(bucket.reset_time);
-            if (reset.success) clean.reset_time = reset.data;
+            if ('reset_time' in bucket) {
+              const reset = SnapshotSchema.shape.windows.element.shape.reset_at.safeParse(bucket.reset_time);
+              clean.reset_time = reset.success ? reset.data : null;
+            }
           }
           quota[key] = clean;
         }

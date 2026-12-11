@@ -50,6 +50,7 @@ export function mapAgyQuota(quota: unknown, observedAt: string): { windows: Quot
       if (absolute.success) reset = absolute.data;
       else {
         const seconds = bucket.reset_in_seconds;
+        if (bucket.reset_time === undefined && seconds === undefined) continue;
         if (typeof seconds !== 'number' || !Number.isFinite(seconds) || seconds < 0) return malformed;
         const time = Date.parse(observedAt) + seconds * 1000;
         if (!Number.isFinite(time) || Math.abs(time) > 8.64e15) return malformed;
